@@ -87,11 +87,14 @@ object Companion {
         Voice.onUtteranceDone = { id -> onSpoken(id) }
     }
 
-    /** Full start: voice + watchers. Called from DataService.onCreate. Idempotent. */
+    /** Full start: voice + wake word + watchers. Called from DataService.onCreate. Idempotent. */
     fun start(context: Context) {
         if (started) return
         started = true
         ensureVoice(context)
+        // The wake word lives in ClearDash itself: spotter runs for the whole car
+        // session (it self-pauses during conversations and without mic permission).
+        WakeSpotter.start(context)
         // a new service run is a new drive: Quiet, history and once-per-drive flags reset
         CompanionState.setQuiet(false)
         CompanionState.setOrb(OrbState.IDLE)
@@ -175,6 +178,7 @@ object Companion {
     fun stop() {
         started = false
         conversationActive = false
+        WakeSpotter.stop()
         retryJob?.cancel()
         retryJob = null
         scope?.cancel()

@@ -56,6 +56,9 @@ android {
 }
 
 dependencies {
+    // Vendored sherpa-onnx runtime for the in-app "Atlas" wake word (copied from the
+    // Atlas app, which uses this exact artifact + the bundled gigaspeech KWS model).
+    implementation(files("libs/sherpa-onnx-1.13.8.aar"))
     implementation("androidx.core:core-ktx:1.13.1")
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")

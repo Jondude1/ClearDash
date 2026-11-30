@@ -63,6 +63,7 @@ import com.jondude1.cleardash.data.DataService
 import com.jondude1.cleardash.BuildConfig
 import com.jondude1.cleardash.companion.Companion
 import com.jondude1.cleardash.companion.CompanionState
+import com.jondude1.cleardash.companion.WakeSpotter
 import com.jondude1.cleardash.data.DataHub
 import com.jondude1.cleardash.data.AutoSelector
 import com.jondude1.cleardash.data.Prefs
@@ -212,11 +213,17 @@ private fun CompanionCard() {
     val quiet = remember(compVersion) { CompanionState.quietDrive }
     val orbLabel = remember(compVersion) { CompanionState.pillLabel() }
     val hermesUp = remember(compVersion) { CompanionState.hermesUp }
+    val wakeState by WakeSpotter.state.collectAsState()
 
     SectionCard("Atlas Companion", "Atlas rides along in the car — the same Hermes brain as at home, with car manners. He greets you with real telemetry (at most once an hour), talks, brings up cards, and now and then points out something interesting about where you're driving.") {
         StatusLine("Atlas", orbLabel.removePrefix("ATLAS · "), orbLabel.contains("AT REST") || orbLabel.contains("QUIET"))
         StatusLine("Hermes (home)", if (hermesUp) "Reachable" else "Unreachable — Atlas keeps retrying", hermesUp)
         StatusLine("Microphone", if (micGranted) "Allowed" else "Needed for talking to Atlas", micGranted)
+        StatusLine(
+            "Wake word (\"Atlas\")",
+            if (!micGranted) "Wake word off — mic permission needed" else wakeState,
+            if (!micGranted) false else wakeState == "listening",
+        )
         if (!micGranted) {
             Pill("Allow microphone") { micLauncher.launch(Manifest.permission.RECORD_AUDIO) }
         }
