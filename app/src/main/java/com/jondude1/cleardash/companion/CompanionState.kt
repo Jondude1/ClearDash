@@ -50,6 +50,15 @@ object CompanionState {
     /** "Kokoro" or "Local TTS" — the engine that spoke the most recent line. */
     @Volatile var voiceEngine: String = "Local TTS"
 
+    // ── v3.2 ──
+    /** Active conversation brain for diagnostics: "Claude direct",
+     *  "Claude direct (Hermes fallback active)" or "Hermes". */
+    @Volatile var brainLabel: String = "Claude direct"
+    /** Road-trip mode (R3-3): explicit voice toggle; dies with the drive. */
+    @Volatile var roadTripMode: Boolean = false
+    /** When this drive (service run) began — long-drive face/drowsiness cues. */
+    @Volatile var driveStartedAt: Long = System.currentTimeMillis()
+
     private val _version = MutableStateFlow(0)
     /** Bumped on every visible change so Compose screens can re-read the volatiles. */
     val version: StateFlow<Int> = _version

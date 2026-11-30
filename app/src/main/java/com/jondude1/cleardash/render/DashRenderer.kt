@@ -12,11 +12,15 @@ import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import com.jondude1.cleardash.car.FaceRenderer
 import com.jondude1.cleardash.car.OrbRenderer
 import com.jondude1.cleardash.companion.CardKind
+import com.jondude1.cleardash.companion.CompCard
 import com.jondude1.cleardash.companion.Companion
 import com.jondude1.cleardash.companion.CompanionState
+import com.jondude1.cleardash.companion.FaceEngine
 import com.jondude1.cleardash.companion.OrbState
+import com.jondude1.cleardash.data.FullSight
 import com.jondude1.cleardash.data.MediaInfo
 import com.jondude1.cleardash.data.Prefs
 import com.jondude1.cleardash.data.Severity
@@ -33,7 +37,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-enum class DashMode(val title: String) { COMPANION("COMPANION"), DASH("DRIVE"), GAUGES("GAUGES"), TIRES("TIRES") }
+enum class DashMode(val title: String) { COMPANION("COMPANION"), DASH("DRIVE"), GAUGES("GAUGES"), EVERYTHING("EVERYTHING"), TIRES("TIRES") }
 
 /**
  * Draws every ClearDash view onto a plain Canvas — the Android Auto surface and the
@@ -85,6 +89,11 @@ class DashRenderer {
     private val dateFmt = SimpleDateFormat("EEEE, MMMM d", Locale.US)
 
     private val orb = OrbRenderer()
+    private val face = FaceRenderer()
+
+    // Face card-reaction bookkeeping (spec H): a new card pulls a glance; a
+    // card that ages out unanswered earns at most one shrug per drive.
+    private var lastSeenCard: CompCard? = null
 
     private var shownSpeed = 0f
     private var lastMode: DashMode? = null
@@ -142,6 +151,7 @@ class DashRenderer {
             DashMode.COMPANION -> drawCompanion(c, body, s)
             DashMode.DASH -> drawDash(c, body, s)
             DashMode.GAUGES -> drawGauges(c, body, s)
+            DashMode.EVERYTHING -> drawEverything(c, body, s)
             DashMode.TIRES -> drawTires(c, body, s)
         }
         if (save >= 0) c.restoreToCount(save)
@@ -760,14 +770,30 @@ class DashRenderer {
 
         drawCompanionHeader(c, header, s)
 
-        // orb, left of center; the speed arc wraps its lower half
+        // The face (spec H), left of center; the speed arc wraps its lower half.
+        // The orbit ring and its satellites are gone — HOME status lives in a
+        // pill under the header now.
         val cx = a.left + a.width() * 0.27f
         val cy = mid.centerY()
         val orbR = min(mid.height() * 0.335f, a.width() * 0.17f)
         val state = CompanionState.orbState
-        val dim = if (CompanionState.quietDrive && state == OrbState.IDLE) 0.6f else 1f
-        orb.drawRings(c, cx, cy, orbR, Pal.SILVER, 0.3f * u)
-        orb.draw(c, cx, cy, orbR, state, now, dim)
+        face.draw(c, cx, cy, orbR, now)
+
+        // HOME status pill, tucked under the header at the left
+        run {
+            val label = "HOME · ${CompanionState.homeStatus}"
+            text.typeface = medium
+            text.textSize = 2.6f * u
+            text.letterSpacing = 0.12f
+            val w = text.measureText(label) + 4.4f * u
+            val top = header.bottom + 0.6f * u
+            r.set(a.left + pad, top, a.left + pad + w, top + 5.2f * u)
+            fill.color = Color.argb(200, 13, 14, 16)
+            c.drawRoundRect(r, 2.6f * u, 2.6f * u, fill)
+            text.color = if (CompanionState.homeStatus != "—") Pal.TEXT2 else Pal.SILVER
+            c.drawText(label, a.left + pad + 2.2f * u, top + 3.6f * u, text)
+            text.letterSpacing = 0f
+        }
 
         // Soul Red speed arc under the orb — sweep vs the limit when known, else 0–100
         val speed = shownSpeed
@@ -786,36 +812,7 @@ class DashRenderer {
             c.drawArc(r, 168f, -196f * frac, false, stroke)
         }
 
-        // satellites on the orbit ring: NAV · HOME · MUSIC · PHONE
-        val nav = s.nav?.takeIf { now - it.updatedAt < 5 * 60_000 }
-        val media = s.media
-        val sats = listOf(
-            Triple("NAV", if (nav != null) nav.distance.ifEmpty { "ROUTE" } else "NO ROUTE", nav != null),
-            Triple("HOME", CompanionState.homeStatus, CompanionState.homeStatus != "—"),
-            Triple("MUSIC", when { media == null -> "—"; media.playing -> "PLAYING"; else -> "PAUSED" }, media?.playing == true),
-            Triple("PHONE", "—", false),
-        )
-        text.typeface = medium
-        text.textSize = 2.6f * u
-        text.letterSpacing = 0.14f
-        sats.forEachIndexed { i, (name, value, active) ->
-            val (sx, sy) = orb.satelliteXY(i, cx, cy, orbR, now)
-            fill.color = if (active) GOLD else Pal.SILVER
-            c.drawCircle(sx, sy, 0.85f * u, fill)
-            val label = "$name · $value"
-            text.color = if (active) Pal.TEXT2 else Pal.SILVER
-            if (sx < cx) {
-                text.textAlign = Paint.Align.RIGHT
-                c.drawText(fit(label, sx - a.left - 2f * u), sx - 2.2f * u, sy + text.textSize * 0.36f, text)
-            } else {
-                text.textAlign = Paint.Align.LEFT
-                c.drawText(fit(label, a.right - sx - 2f * u), sx + 2.2f * u, sy + text.textSize * 0.36f, text)
-            }
-        }
-        text.textAlign = Paint.Align.LEFT
-        text.letterSpacing = 0f
-
-        // speed digits below-left of the orb + limit badge
+        // speed digits below-left of the face + the road-sign limit chip (G-2)
         val shown = if (s.bestSpeed == null) "––" else speed.roundToInt().toString()
         text.typeface = condensed
         text.textSize = 11.5f * u
@@ -828,9 +825,10 @@ class DashRenderer {
         text.textSize = 3.0f * u
         text.letterSpacing = 0.3f
         text.color = Pal.TEXT2
+        val mphW = text.measureText("MPH")
         c.drawText("MPH", speedX + numW + 1.6f * u, speedBase, text)
         text.letterSpacing = 0f
-        if (limit != null) drawLimitBadge(c, cx + orbR * 1.02f, cy + orbR * 1.30f, 3.6f * u, limit)
+        if (limit != null) drawLimitChip(c, speedX + numW + 1.6f * u + mphW + 3f * u, speedBase, limit)
 
         // right column: announcement card over conversation card
         val rx = cx + orbR * 1.52f + 3f * u
@@ -886,8 +884,21 @@ class DashRenderer {
 
     private fun drawAnnouncementCard(c: Canvas, b: RectF, now: Long) {
         var card = CompanionState.currentCard
+        // Face card reactions (spec H): a NEW card pulls the eyes toward it
+        // (cards live right of the face) with curiosity asymmetry; a card that
+        // ages out unanswered earns one soft shrug per drive at most.
+        if (card != null && card !== lastSeenCard) {
+            lastSeenCard = card
+            FaceEngine.react(FaceEngine.Reaction.CARD_GLANCE)
+        }
         // non-sticky cards age out back to the resting hint card
-        if (card != null && !card.sticky && now - card.at > 25_000) card = null
+        if (card != null && !card.sticky && now - card.at > 25_000) {
+            if (lastSeenCard === card) {
+                lastSeenCard = null
+                FaceEngine.react(FaceEngine.Reaction.SHRUG)
+            }
+            card = null
+        }
         val border = when (card?.kind) {
             CardKind.ALERT -> Pal.ALARM
             else -> GOLD
@@ -1070,19 +1081,35 @@ class DashRenderer {
     }
 
     /** Round road-sign badge: white disc, Soul Red ring, black number. */
-    private fun drawLimitBadge(c: Canvas, cx: Float, cy: Float, rad: Float, limit: Int) {
+    /**
+     * The speed limit as a little road sign (G-2): white rounded rect, LIMIT
+     * caption, black numerals — reads as a sign, not a gauge. [x] is the left
+     * edge; [baseY] is the baseline of the speed digits it sits beside.
+     * Returns the chip's width so callers can advance past it.
+     */
+    private fun drawLimitChip(c: Canvas, x: Float, baseY: Float, limit: Int): Float {
+        val w = 8.8f * u
+        val h = 10.6f * u
+        val top = baseY - h + 1.4f * u
+        r.set(x, top, x + w, top + h)
         fill.color = Color.WHITE
-        c.drawCircle(cx, cy, rad, fill)
+        c.drawRoundRect(r, 1.5f * u, 1.5f * u, fill)
         stroke.shader = null
-        stroke.strokeWidth = 0.55f * u
-        stroke.color = Pal.RED
-        c.drawCircle(cx, cy, rad - 0.3f * u, stroke)
+        stroke.strokeWidth = 0.5f * u
+        stroke.color = Color.BLACK
+        c.drawRoundRect(r, 1.5f * u, 1.5f * u, stroke)
         text.textAlign = Paint.Align.CENTER
-        text.typeface = condensed
-        text.textSize = fitTextSize(limit.toString(), rad * 1.5f, rad * 1.15f, rad * 0.6f)
         text.color = Color.BLACK
-        c.drawText(limit.toString(), cx, cy + text.textSize * 0.36f, text)
+        text.typeface = bold
+        text.textSize = 2.1f * u
+        text.letterSpacing = 0.18f
+        c.drawText("LIMIT", x + w / 2f, top + 3.4f * u, text)
+        text.letterSpacing = 0f
+        text.typeface = condensed
+        text.textSize = 5.8f * u
+        c.drawText(limit.toString(), x + w / 2f, top + h - 1.5f * u, text)
         text.textAlign = Paint.Align.LEFT
+        return w
     }
 
     // ───────────────────────── GAUGES ─────────────────────────
@@ -1095,6 +1122,84 @@ class DashRenderer {
         // warn stays last so call sites can use a trailing lambda
         val warn: (Float) -> Int?,
     )
+
+    // Cached census-page lines (recomputed at most every 2 s — the readiness
+    // summary parses stored JSON, too heavy for every frame).
+    private var everythingLines: List<String> = emptyList()
+    private var everythingLinesAt = 0L
+
+    /**
+     * The "Everything" page (F-2): a parked inspection view of every verified
+     * extended stream the census promoted, plus the inspection verdict and
+     * readiness summary. Nothing here is driving-critical — it's the car's
+     * full chart, for reading while parked.
+     */
+    private fun drawEverything(c: Canvas, a: RectF, s: VehicleState) {
+        val p = 5.5f * u
+        val box = RectF(a.left + p, a.top + 1f * u, a.right - p, a.bottom - p)
+        panel(c, box)
+        val x = box.left + 4.5f * u
+        var y = box.top + 6.5f * u
+
+        caps(c, "FULL-SIGHT CENSUS", x, y, box.width() - 9f * u, GOLD, 3.0f)
+        y += 5.5f * u
+        text.typeface = bold
+        text.textSize = 4.6f * u
+        text.color = Pal.TEXT
+        val verdict = FullSight.inspectionVerdict(
+            s.obd.dtcs.count { !it.pending },
+            s.obd.dtcs.count { it.pending },
+        )
+        c.drawText(
+            fit("This CX-5 offers ${s.censusCount} data points · PA inspection today: ${verdict.uppercase()} (estimate)", box.width() - 9f * u),
+            x, y, text,
+        )
+        y += 6.5f * u
+
+        val now = System.currentTimeMillis()
+        if (now - everythingLinesAt > 2_000) {
+            everythingLinesAt = now
+            val lines = mutableListOf<String>()
+            FullSight.readinessSummary()?.let { (ready, total) ->
+                lines += "Emissions monitors ready: $ready of $total"
+            }
+            FullSight.lastFreezeFrame()?.let { (code, summary) ->
+                lines += "Last freeze frame: $code — $summary"
+            }
+            everythingLines = lines
+        }
+        text.typeface = regular
+        text.textSize = 3.4f * u
+        text.color = Pal.TEXT2
+        for (line in everythingLines) {
+            c.drawText(fit(line, box.width() - 9f * u), x, y, text)
+            y += 5f * u
+        }
+        y += 2f * u
+
+        // two-column label/value grid of the verified extended streams
+        val entries = s.extended.entries.sortedBy { it.key }
+        if (entries.isEmpty()) {
+            text.color = Pal.SILVER
+            c.drawText("No extended streams verified yet — the census runs on the next OBD connection.", x, y, text)
+            return
+        }
+        val colW = (box.width() - 9f * u) / 2f
+        val rowH = 6.4f * u
+        entries.take(16).forEachIndexed { i, (label, value) ->
+            val colX = x + (i % 2) * colW
+            val rowY = y + (i / 2) * rowH
+            if (rowY > box.bottom - 3f * u) return@forEachIndexed
+            text.typeface = medium
+            text.textSize = 3.1f * u
+            text.color = Pal.TEXT2
+            c.drawText(fit(label.uppercase(), colW * 0.58f), colX, rowY, text)
+            text.typeface = bold
+            text.textSize = 3.6f * u
+            text.color = Pal.TEXT
+            c.drawText(fit(value, colW * 0.4f), colX + colW * 0.6f, rowY, text)
+        }
+    }
 
     private fun drawGauges(c: Canvas, a: RectF, s: VehicleState) {
         val o = s.obd
@@ -1129,12 +1234,11 @@ class DashRenderer {
             drawGauge(c, RectF(x + 1.6f * u, y + 0.8f * u, x + cw - 1.6f * u, y + ch - 0.8f * u), g, o.connected, o.status)
         }
 
-        // bottom row: limit badge + speed on the left, tires pill on the right
+        // bottom row: limit road-sign chip + speed on the left, tires pill right
         val rowCy = box.bottom + 5.8f * u
         var sx = a.left + p
         s.speedLimitMph?.let { lim ->
-            drawLimitBadge(c, sx + 3.2f * u, rowCy, 3.2f * u, lim)
-            sx += 8.6f * u
+            sx += drawLimitChip(c, sx, rowCy + 2.4f * u, lim) + 2.2f * u
         }
         val spd = if (s.bestSpeed == null) "––" else shownSpeed.roundToInt().toString()
         text.typeface = condensed

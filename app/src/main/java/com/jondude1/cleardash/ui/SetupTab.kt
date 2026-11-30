@@ -61,12 +61,18 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.jondude1.cleardash.data.DataService
 import com.jondude1.cleardash.BuildConfig
+import com.jondude1.cleardash.companion.BatteryHealth
+import com.jondude1.cleardash.companion.Captures
 import com.jondude1.cleardash.companion.Companion
 import com.jondude1.cleardash.companion.CompanionState
+import com.jondude1.cleardash.companion.Maintenance
 import com.jondude1.cleardash.companion.WakeSpotter
 import com.jondude1.cleardash.data.DataHub
 import com.jondude1.cleardash.data.AutoSelector
+import com.jondude1.cleardash.data.FullSight
+import com.jondude1.cleardash.data.MedChart
 import com.jondude1.cleardash.data.Prefs
+import com.jondude1.cleardash.data.RoadMemory
 import com.jondude1.cleardash.data.SeenSensor
 import com.jondude1.cleardash.data.TpmsRegistry
 import com.jondude1.cleardash.data.TpmsSource
@@ -111,6 +117,7 @@ fun SetupTab() {
         KnobCard()
         CompanionCard()
         VehicleCard(prefsVersion)
+        CarSightCard(prefsVersion)
         DevicesAutoCard(prefsVersion)
         VerifyAllCard(prefsVersion)
         ObdCard(prefsVersion)
@@ -216,6 +223,7 @@ private fun CompanionCard() {
     val wakeState by WakeSpotter.state.collectAsState()
     var ttsUrl by remember { mutableStateOf(Prefs.ttsUrl) }
     var wakeSens by remember { mutableStateOf(Prefs.wakeSensitivity) }
+    var brainMode by remember { mutableStateOf(Prefs.brainMode) }
     // v3.1 diagnostics — Jon's evidence channel, read live off CompanionState
     val diag = remember(compVersion) {
         object {
@@ -227,6 +235,9 @@ private fun CompanionCard() {
             val hermesErr = CompanionState.lastHermesError
             val recognizer = CompanionState.recognizerMode
             val voice = CompanionState.voiceEngine
+            val brain = CompanionState.brainLabel
+            val capturesPending = Captures.pending().size
+            val capturesDelivered = Prefs.capturesDelivered
             val home = CompanionState.homeStatus
             val lastTrip = Prefs.lastTripSummary
             val lastTripAt = Prefs.lastTripAt
@@ -245,6 +256,12 @@ private fun CompanionCard() {
         if (!micGranted) {
             Pill("Allow microphone") { micLauncher.launch(Manifest.permission.RECORD_AUDIO) }
         }
+        Text("Conversation brain", color = C.text, fontSize = 15.sp)
+        Segmented(listOf("Claude direct", "Hermes"), if (brainMode == "claude") 0 else 1) { i ->
+            brainMode = if (i == 0) "claude" else "hermes"
+            Prefs.brainMode = brainMode
+        }
+        Hint("Claude direct (default) talks to the lean car-brain proxy on Athena — fast turns on your Claude subscription. If it fails twice in a drive, Hermes takes over for the rest of that drive. Hermes always stays the memory of record: remember-this captures, car digests and home status go to Hermes either way. Atlas can't send texts yet — ETA messages are composed and shown on the card, ready to use.")
         OutlinedTextField(
             value = url,
             onValueChange = { url = it },
@@ -291,12 +308,18 @@ private fun CompanionCard() {
         )
         StatusLine("Wakes this drive", "${diag.wakes}", null)
         StatusLine("Empty wakes", "${diag.emptyWakes} (woke, heard nothing)", if (diag.emptyWakes == 0) true else null)
+        StatusLine("Brain", diag.brain, null)
         StatusLine(
-            "Hermes latency",
+            "Last-turn latency",
             if (diag.latency < 0) "No call yet" else "${diag.latency} ms",
             null,
         )
-        StatusLine("Hermes last error", diag.hermesErr.ifBlank { "None" }, diag.hermesErr.isBlank())
+        StatusLine("Brain last error", diag.hermesErr.ifBlank { "None" }, diag.hermesErr.isBlank())
+        StatusLine(
+            "Voice captures",
+            "${diag.capturesPending} waiting for Hermes · ${diag.capturesDelivered} delivered",
+            diag.capturesPending == 0,
+        )
         StatusLine("Recognizer", diag.recognizer, null)
         StatusLine("Voice engine", diag.voice, null)
         StatusLine("Home status", diag.home, null)
@@ -331,6 +354,85 @@ private fun VehicleCard(prefsVersion: Int) {
     }
 }
 
+
+@Composable
+private fun CarSightCard(prefsVersion: Int) {
+    val state by DataHub.state.collectAsState()
+    var rescans by remember { mutableIntStateOf(0) }
+    val censusCount = remember(prefsVersion, rescans, state.censusCount) { FullSight.capabilityCount() }
+    val censusDate = remember(prefsVersion, rescans) {
+        if (Prefs.censusAt == 0L) "never"
+        else java.text.SimpleDateFormat("MMM d", java.util.Locale.US).format(java.util.Date(Prefs.censusAt))
+    }
+    val verified = remember(prefsVersion, rescans, state.censusCount) { FullSight.verifiedCandidates().map { it.name } }
+    val verdict = FullSight.inspectionVerdict(
+        state.obd.dtcs.count { !it.pending },
+        state.obd.dtcs.count { it.pending },
+    )
+    val readiness = FullSight.readinessSummary()
+    val oilSince = Maintenance.milesSinceOil()
+    val rotSince = Maintenance.milesSinceRotation()
+    var inspMonth by remember { mutableIntStateOf(Prefs.inspectionMonth) }
+    val monthAbbr = listOf("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+    val chartLines = remember(prefsVersion) { MedChart.chartLines() }
+    val batteryLine = remember(prefsVersion) { BatteryHealth.summaryLine() }
+    val roughCount = remember(prefsVersion) { RoadMemory.knownCount() }
+
+    SectionCard(
+        "Full-sight car",
+        "On its first drive, ClearDash maps everything this CX-5 offers — every standard data point plus Mazda's extended streams, each verified before it's trusted — and keeps the car's medical chart: fault history with freeze frames, emissions readiness, fuel-economy and warm-up trends, tire leak rates, and how hard the battery has to crank. Read-only, always: nothing here ever clears a code.",
+    ) {
+        StatusLine("This CX-5 offers", "$censusCount data points (census: $censusDate)", censusCount > 0)
+        StatusLine(
+            "Verified extended streams",
+            if (verified.isEmpty()) "None yet — candidates are probed each drive" else verified.joinToString(", "),
+            verified.isNotEmpty(),
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Pill("Re-scan the car") {
+                Prefs.censusRequested = true
+                rescans++
+            }
+        }
+        Hint("The re-scan runs on the next OBD connection and takes about a minute of driving.")
+        StatusLine("PA inspection today (estimate)", verdict.replaceFirstChar { it.uppercase() }, verdict == "likely")
+        StatusLine(
+            "Emissions monitors",
+            readiness?.let { (ready, total) -> "$ready of $total ready" } ?: "Not read yet this drive",
+            readiness?.let { (ready, total) -> ready == total },
+        )
+        StatusLine("Freeze frames stored", "${FullSight.freezeFrameCount()}", null)
+        StatusLine("Battery, cranking", batteryLine, null)
+        StatusLine("Known rough spots", "$roughCount", null)
+        chartLines.forEach { line -> StatusLine("Trend", line, null) }
+
+        Text("Maintenance memory", color = C.text, fontSize = 15.sp)
+        StatusLine(
+            "Oil",
+            "$oilSince mi since change · ${Prefs.oilThresholdMi - oilSince} left",
+            Prefs.oilThresholdMi - oilSince > 200,
+        )
+        StatusLine(
+            "Tire rotation",
+            "$rotSince mi since rotation · ${Prefs.rotationThresholdMi - rotSince} left",
+            Prefs.rotationThresholdMi - rotSince > 200,
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Pill("Oil changed") { Prefs.oilResetMiles = Prefs.drivenMiles }
+            Pill("Tires rotated") { Prefs.rotationResetMiles = Prefs.drivenMiles }
+        }
+        Text("Inspection due month", color = C.text, fontSize = 15.sp)
+        Segmented(monthAbbr.take(6), if (inspMonth in 1..6) inspMonth - 1 else -1) { i ->
+            inspMonth = i + 1
+            Prefs.inspectionMonth = inspMonth
+        }
+        Segmented(monthAbbr.drop(6), if (inspMonth in 7..12) inspMonth - 7 else -1) { i ->
+            inspMonth = i + 7
+            Prefs.inspectionMonth = inspMonth
+        }
+        Hint("Atlas mentions maintenance in the greeting when something's close — at most once a week per item. You can also just say \"Atlas, I changed the oil.\"")
+    }
+}
 
 // ───────────────────────── Devices auto-select ─────────────────────────
 

@@ -25,9 +25,63 @@ object HermesClient {
     /** One past exchange, oldest first. */
     data class Turn(val user: String, val assistant: String)
 
+    // ── brain transport (Jon, 2026-11-30) ──
+    // CONVERSATION runs on the lean car-brain proxy (Claude subscription,
+    // compact prompt) by default — Hermes takes ~17k tokens of context per
+    // turn and answers too slowly for a driving conversation. Two failed
+    // Claude calls in a drive and conversation falls back to Hermes for the
+    // rest of that drive. MEMORY/ACTION traffic (remember-this, digests, home
+    // status, sends) always goes to Hermes via [chatHermes] — Hermes stays
+    // the memory of record.
+    @Volatile var hermesFallbackActive: Boolean = false
+        private set
+    private var claudeFailures = 0
+
+    fun resetDriveBrain() {
+        hermesFallbackActive = false
+        claudeFailures = 0
+        updateBrainLabel()
+    }
+
+    private fun conversationUsesHermes(): Boolean =
+        Prefs.brainMode != "claude" || hermesFallbackActive
+
+    fun brainLabel(): String = when {
+        Prefs.brainMode != "claude" -> "Hermes"
+        hermesFallbackActive -> "Claude direct (Hermes fallback active)"
+        else -> "Claude direct"
+    }
+
+    private fun updateBrainLabel() {
+        CompanionState.brainLabel = brainLabel()
+        CompanionState.bump()
+    }
+
+    private fun noteClaudeResult(ok: Boolean) {
+        if (Prefs.brainMode != "claude") return
+        if (ok) {
+            claudeFailures = 0
+            return
+        }
+        claudeFailures++
+        if (claudeFailures >= 2 && !hermesFallbackActive) {
+            hermesFallbackActive = true
+            Log.w(TAG, "Claude-direct failed $claudeFailures times — Hermes fallback for the rest of the drive")
+            updateBrainLabel()
+        }
+    }
+
+    /** URL for a call: the proxy serves /chat + /chat/stream; Hermes serves /chat/completions. */
+    private fun endpoint(useHermes: Boolean, stream: Boolean): String = if (useHermes) {
+        "${Prefs.hermesUrl.trimEnd('/')}/chat/completions"
+    } else {
+        "${Prefs.carBrainUrl.trimEnd('/')}${if (stream) "/chat/stream" else "/chat"}"
+    }
+
     private fun recordOk(latencyMs: Long) {
         CompanionState.lastHermesLatencyMs = latencyMs
         CompanionState.lastHermesError = ""
+        CompanionState.brainLabel = brainLabel()
         CompanionState.bump()
     }
 
@@ -51,8 +105,9 @@ object HermesClient {
         }
 
     /**
-     * Sends one user message and returns Hermes' reply text, or null on any failure
-     * (unreachable, timeout, non-2xx, unparseable) — callers run the offline flow.
+     * Conversation chat: routed to the active brain (Claude-direct by default,
+     * Hermes on the Setup setting or after two Claude failures — in which case
+     * this very call retries against Hermes so the conversation doesn't die).
      * Blocking: call from a background thread.
      */
     fun chat(
@@ -61,11 +116,37 @@ object HermesClient {
         userText: String,
         recordDiagnostics: Boolean = true,
     ): String? {
-        val base = Prefs.hermesUrl.trimEnd('/')
+        val useHermes = conversationUsesHermes()
+        val out = chatOnce(useHermes, systemPrompt, history, userText, recordDiagnostics)
+        if (!useHermes) {
+            noteClaudeResult(out != null)
+            if (out == null && hermesFallbackActive) {
+                // the failure that tripped the fallback: retry on Hermes now
+                return chatOnce(true, systemPrompt, history, userText, recordDiagnostics)
+            }
+        }
+        return out
+    }
+
+    /** Memory/action chat: ALWAYS Hermes, whatever the conversation brain is. */
+    fun chatHermes(
+        systemPrompt: String,
+        history: List<Turn>,
+        userText: String,
+        recordDiagnostics: Boolean = true,
+    ): String? = chatOnce(true, systemPrompt, history, userText, recordDiagnostics)
+
+    private fun chatOnce(
+        useHermes: Boolean,
+        systemPrompt: String,
+        history: List<Turn>,
+        userText: String,
+        recordDiagnostics: Boolean = true,
+    ): String? {
         val startedAt = System.currentTimeMillis()
         return try {
             val res = Net.request(
-                "$base/chat/completions",
+                endpoint(useHermes, stream = false),
                 method = "POST",
                 headers = mapOf("Content-Type" to "application/json"),
                 body = payload(systemPrompt, history, userText, stream = false).toString(),
@@ -104,17 +185,29 @@ object HermesClient {
         userText: String,
         onSentence: (String) -> Unit,
     ): String? {
-        val base = Prefs.hermesUrl.trimEnd('/')
+        val useHermes = conversationUsesHermes()
+        val out = chatStreamOnce(useHermes, systemPrompt, history, userText, onSentence)
+        if (!useHermes) noteClaudeResult(out != null)
+        return out
+    }
+
+    private fun chatStreamOnce(
+        useHermes: Boolean,
+        systemPrompt: String,
+        history: List<Turn>,
+        userText: String,
+        onSentence: (String) -> Unit,
+    ): String? {
         val startedAt = System.currentTimeMillis()
         var conn: HttpURLConnection? = null
         try {
-            conn = URL("$base/chat/completions").openConnection() as HttpURLConnection
+            conn = URL(endpoint(useHermes, stream = true)).openConnection() as HttpURLConnection
             conn.requestMethod = "POST"
             conn.connectTimeout = 10_000
             conn.readTimeout = 60_000
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json")
-            conn.setRequestProperty("User-Agent", "ClearDash/3.1 (Android)")
+            conn.setRequestProperty("User-Agent", "ClearDash/3.2 (Android)")
             conn.outputStream.use {
                 it.write(payload(systemPrompt, history, userText, stream = true).toString().toByteArray(Charsets.UTF_8))
             }
@@ -190,6 +283,17 @@ object HermesClient {
         val base = Prefs.hermesUrl.trimEnd('/')
         return try {
             Net.request("$base/models", timeoutMs = 8_000).code in 200..299
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /** Liveness of the active CONVERSATION brain (what the retry loop waits on). */
+    fun pingBrain(): Boolean {
+        if (conversationUsesHermes()) return ping()
+        return try {
+            // the proxy is up if it answers at all (even a 404 on /models)
+            Net.request("${Prefs.carBrainUrl.trimEnd('/')}/models", timeoutMs = 8_000).code in 200..499
         } catch (_: Exception) {
             false
         }

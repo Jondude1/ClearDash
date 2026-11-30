@@ -1,6 +1,7 @@
 package com.jondude1.cleardash.companion
 
 import com.jondude1.cleardash.data.Geo
+import com.jondude1.cleardash.data.Prefs
 import com.jondude1.cleardash.data.VehicleState
 import kotlin.math.roundToInt
 
@@ -15,8 +16,9 @@ import kotlin.math.roundToInt
  * the tracker ends silently. A real trip fires [onTripEnd] exactly once.
  */
 object TripTracker {
-    /** (headline, sub, one-line summary) — spoken line + Setup record derive from these. */
-    var onTripEnd: ((headline: String, sub: String, summary: String) -> Unit)? = null
+    /** (headline, sub, one-line summary, highlights) — the highlights feed the
+     *  road-trip mode long-form debrief (R3-3): roads travelled, facts told, stops. */
+    var onTripEnd: ((headline: String, sub: String, summary: String, highlights: List<String>) -> Unit)? = null
 
     private var active = false
     private var startMs = 0L
@@ -29,6 +31,27 @@ object TripTracker {
     private var wasObdConnected = false
     private val dtcs = LinkedHashMap<String, String>()
 
+    // road-trip story accumulation (R3-3)
+    private val roadsSeen = LinkedHashSet<String>()
+    private var factsTold = 0
+    private var stops = 0
+    private var stillEpisodeStart = 0L
+    private var stillCounted = false
+
+    /** Miles driven so far in the active trip (0 when no trip is running). */
+    val activeMiles: Double get() = if (active) distM / 1609.34 else 0.0
+    /** Minutes the active trip has been running (0 when idle). */
+    val activeMinutes: Long get() = if (active) (System.currentTimeMillis() - startMs) / 60_000L else 0L
+    val isActive: Boolean get() = active
+
+    /** Companion calls this whenever idle chatter lands a fact. */
+    fun noteFact() { factsTold++ }
+
+    /** Fuel economy of the most recently finished trip, when it could be
+     *  computed honestly (fuel-% delta over ≥5 miles) — feeds MedChart (F-4). */
+    @Volatile var lastTripMpg: Float? = null
+        private set
+
     fun reset() {
         active = false
         distM = 0.0
@@ -38,6 +61,11 @@ object TripTracker {
         lastLon = null
         stillSince = 0L
         dtcs.clear()
+        roadsSeen.clear()
+        factsTold = 0
+        stops = 0
+        stillEpisodeStart = 0L
+        stillCounted = false
     }
 
     fun onTick(s: VehicleState) {
@@ -52,12 +80,30 @@ object TripTracker {
                 maxSpeed = speed
                 startFuel = s.obd.fuelPct
                 dtcs.clear()
+                roadsSeen.clear()
+                factsTold = 0
+                stops = 0
                 stillSince = 0L
+                stillEpisodeStart = 0L
+                stillCounted = false
                 lastLat = s.lat
                 lastLon = s.lon
             }
             wasObdConnected = s.obd.connected
             return
+        }
+
+        // story accumulation: roads travelled + real stops (≥2 min still, then moving again)
+        s.roadName?.takeIf { it.isNotBlank() }?.let { roadsSeen += it }
+        if (speed < 0.5f) {
+            if (stillEpisodeStart == 0L) stillEpisodeStart = now
+            if (!stillCounted && now - stillEpisodeStart >= 120_000L) {
+                stillCounted = true
+            }
+        } else {
+            if (stillCounted) stops++
+            stillEpisodeStart = 0L
+            stillCounted = false
         }
 
         // accumulate
@@ -103,6 +149,12 @@ object TripTracker {
         if (startFuel != null && endFuel != null && startFuel != endFuel) {
             parts += "Fuel $startFuel% → $endFuel%"
         }
+        // Honest MPG: only from a real fuel-% drop over a real distance.
+        val sf = startFuel
+        lastTripMpg = if (sf != null && endFuel != null && sf - endFuel >= 3 && miles >= 5.0) {
+            val gallons = (sf - endFuel) / 100.0 * Prefs.tankGal
+            if (gallons > 0.2) (miles / gallons).toFloat() else null
+        } else null
         if (maxSpeed >= 1f) parts += "top speed ${maxSpeed.roundToInt()}"
         if (dtcs.isNotEmpty()) {
             val (code, desc) = dtcs.entries.first()
@@ -111,6 +163,11 @@ object TripTracker {
         }
         val sub = parts.joinToString(" · ")
         val summary = if (sub.isEmpty()) headline else "$headline — $sub"
-        onTripEnd?.invoke(headline, sub, summary)
+
+        val highlights = mutableListOf<String>()
+        if (roadsSeen.isNotEmpty()) highlights += "Roads: " + roadsSeen.take(5).joinToString(", ")
+        if (factsTold > 0) highlights += "$factsTold things Atlas pointed out along the way"
+        if (stops > 0) highlights += "$stops stop${if (stops > 1) "s" else ""}"
+        onTripEnd?.invoke(headline, sub, summary, highlights)
     }
 }

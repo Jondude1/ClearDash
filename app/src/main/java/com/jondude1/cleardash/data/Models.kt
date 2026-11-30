@@ -86,8 +86,17 @@ data class VehicleState(
     /** GPS course over ground, degrees (0 = north). Null when the fix carries no bearing. */
     val headingDeg: Float? = null,
     val speedLimitMph: Int? = null,
+    /** OSM way id of the segment the limit belongs to (segment identity for G-3 re-arming). */
+    val speedLimitWayId: Long? = null,
     /** Name/ref of the road the OSM lookup matched, when it has one (e.g. "I-79", "Main St"). */
     val roadName: String? = null,
+    /** Last sharp vertical jolt from the accelerometer (R3-1): when + peak g above gravity. */
+    val lastJoltAt: Long = 0L,
+    val lastJoltG: Float = 0f,
+    /** Census-verified extended telemetry (F-2), display-ready label → value. */
+    val extended: Map<String, String> = emptyMap(),
+    /** How many data points the full-sight census found on this car (F-1). */
+    val censusCount: Int = 0,
     val nav: NavInfo? = null,
     val obd: ObdData = ObdData(),
     val tires: Map<Wheel, TireReading> = emptyMap(),

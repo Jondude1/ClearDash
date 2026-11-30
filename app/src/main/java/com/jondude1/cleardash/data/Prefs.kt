@@ -54,6 +54,9 @@ object Prefs {
             val id = current[oldWheel]
             if (id == null) remove("tire_${newWheel.name}") else putString("tire_${newWheel.name}", id)
         }
+        // A remap happens because the tires were rotated (R2-4): reset the
+        // rotation counter too — the CarSightCard shows it took effect.
+        putFloat("rotation_reset_miles", drivenMiles)
     }
 
     var tireLowPsi: Int
@@ -147,4 +150,106 @@ object Prefs {
     var lastTripAt: Long
         get() = sp.getLong("last_trip_at", 0L)
         set(v) = edit { putLong("last_trip_at", v) }
+
+    // ───────────────────────── v3.2 ─────────────────────────
+
+    /**
+     * Conversation brain (Jon, 2026-11-30): "claude" = the lean car-brain proxy on
+     * Athena (Claude subscription, compact prompt, fast turns) — the DEFAULT.
+     * "hermes" = the Hermes gateway. Memory/action traffic (remember-this, digests,
+     * home status, sends) always goes to Hermes regardless of this setting.
+     */
+    var brainMode: String
+        get() = sp.getString("brain_mode", null) ?: "claude"
+        set(v) = edit { putString("brain_mode", v) }
+
+    /** Base URL of the car-brain proxy (no path prefix — it serves /chat, /chat/stream). */
+    var carBrainUrl: String
+        get() = sp.getString("carbrain_url", null)?.takeIf { it.isNotBlank() } ?: "http://100.67.98.121:8643"
+        set(v) = edit { putString("carbrain_url", v.trim().trimEnd('/')) }
+
+    /** Total GPS miles ClearDash has accumulated across all drives (maintenance odometer). */
+    var drivenMiles: Float
+        get() = sp.getFloat("driven_miles", 0f)
+        set(v) { sp.edit().putFloat("driven_miles", v).apply() }
+
+    /** drivenMiles at the last oil change / tire rotation (miles-since = driven − baseline). */
+    var oilResetMiles: Float
+        get() = sp.getFloat("oil_reset_miles", 0f)
+        set(v) = edit { putFloat("oil_reset_miles", v) }
+    var rotationResetMiles: Float
+        get() = sp.getFloat("rotation_reset_miles", 0f)
+        set(v) = edit { putFloat("rotation_reset_miles", v) }
+    var oilThresholdMi: Int
+        get() = sp.getInt("oil_threshold", 5_000)
+        set(v) = edit { putInt("oil_threshold", v) }
+    var rotationThresholdMi: Int
+        get() = sp.getInt("rotation_threshold", 7_500)
+        set(v) = edit { putInt("rotation_threshold", v) }
+    /** PA inspection due month, 1–12; 0 = not set. */
+    var inspectionMonth: Int
+        get() = sp.getInt("inspection_month", 0)
+        set(v) = edit { putInt("inspection_month", v) }
+    /** Last time each maintenance item was spoken in a greeting (weekly repeat cap). */
+    fun maintSpokenAt(key: String): Long = sp.getLong("maint_spoken_$key", 0L)
+    fun stampMaintSpoken(key: String, now: Long) { sp.edit().putLong("maint_spoken_$key", now).apply() }
+
+    /** Place reminders (R2-1), JSON array — see companion/PlaceReminders. */
+    var placeRemindersJson: String
+        get() = sp.getString("place_reminders", "[]") ?: "[]"
+        set(v) = edit { putString("place_reminders", v) }
+
+    /** Voice captures waiting for Hermes delivery (R2-2), JSON array. */
+    var pendingCapturesJson: String
+        get() = sp.getString("pending_captures", "[]") ?: "[]"
+        set(v) = edit { putString("pending_captures", v) }
+    var capturesDelivered: Int
+        get() = sp.getInt("captures_delivered", 0)
+        set(v) = edit { putInt("captures_delivered", v) }
+
+    /** Rough-road spots (R3-1), JSON array — see data/RoadMemory. */
+    var roughSpotsJson: String
+        get() = sp.getString("rough_spots", "[]") ?: "[]"
+        set(v) = edit { putString("rough_spots", v) }
+
+    /** Crank-voltage history (R3-2), JSON array of {at, minV, tempF}. */
+    var crankHistoryJson: String
+        get() = sp.getString("crank_history", "[]") ?: "[]"
+        set(v) = edit { putString("crank_history", v) }
+    var batteryWarnSpokenAt: Long
+        get() = sp.getLong("battery_warn_at", 0L)
+        set(v) = edit { putLong("battery_warn_at", v) }
+
+    /** Full-sight census (F-1): persisted capability map JSON + when it ran. */
+    var capabilityMapJson: String
+        get() = sp.getString("capability_map", "") ?: ""
+        set(v) = edit { putString("capability_map", v) }
+    var censusAt: Long
+        get() = sp.getLong("census_at", 0L)
+        set(v) = edit { putLong("census_at", v) }
+    /** Setup's "Re-scan the car" button sets this; ObdSource consumes it on connect. */
+    var censusRequested: Boolean
+        get() = sp.getBoolean("census_requested", false)
+        set(v) = edit { putBoolean("census_requested", v) }
+
+    /** Freeze frames captured when codes first appeared (F-3), JSON array. */
+    var freezeFramesJson: String
+        get() = sp.getString("freeze_frames", "[]") ?: "[]"
+        set(v) = edit { putString("freeze_frames", v) }
+    /** Pending-code notes waiting for the next greeting slot (F-3), JSON array of strings. */
+    var pendingCodeNotesJson: String
+        get() = sp.getString("pending_code_notes", "[]") ?: "[]"
+        set(v) = edit { putString("pending_code_notes", v) }
+
+    /** Medical-chart trend samples (F-4), one JSON object — see data/MedChart. */
+    var medChartJson: String
+        get() = sp.getString("med_chart", "{}") ?: "{}"
+        set(v) = edit { putString("med_chart", v) }
+    fun trendSpokenAt(key: String): Long = sp.getLong("trend_spoken_$key", 0L)
+    fun stampTrendSpoken(key: String, now: Long) { sp.edit().putLong("trend_spoken_$key", now).apply() }
+
+    /** Speed-limit corridor cache (G-1), JSON object keyed by ~110 m grid cell. */
+    var limitCacheJson: String
+        get() = sp.getString("limit_cache", "{}") ?: "{}"
+        set(v) = edit { putString("limit_cache", v) }
 }

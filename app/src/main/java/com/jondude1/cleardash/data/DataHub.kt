@@ -35,6 +35,7 @@ object DataHub {
     private var scope: CoroutineScope? = null
     private var location: LocationSource? = null
     private var tpms: TpmsSource? = null
+    private var accel: AccelSource? = null
 
     fun init(context: Context) {
         app = context.applicationContext
@@ -79,6 +80,7 @@ object DataHub {
         update { it.copy(running = true) }
 
         location = LocationSource(app).also { it.start() }
+        accel = AccelSource(app).also { it.start() }
         tpms = TpmsSource(app).also { it.startBackground() }
         MediaSource.start(app)
         s.launch { SpeedLimitSource.run() }
@@ -112,6 +114,7 @@ object DataHub {
 
     private fun stopAll() {
         location?.stop(); location = null
+        accel?.stop(); accel = null
         tpms?.stopBackground(); tpms = null
         MediaSource.stop()
         scope?.cancel(); scope = null

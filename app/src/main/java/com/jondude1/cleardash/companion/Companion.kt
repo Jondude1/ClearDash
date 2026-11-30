@@ -9,12 +9,17 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.jondude1.cleardash.data.CarAlert
 import com.jondude1.cleardash.data.DataHub
+import com.jondude1.cleardash.data.FullSight
 import com.jondude1.cleardash.data.Geo
+import com.jondude1.cleardash.data.MedChart
 import com.jondude1.cleardash.data.MediaSource
+import com.jondude1.cleardash.data.Net
 import com.jondude1.cleardash.data.Prefs
+import com.jondude1.cleardash.data.RoadMemory
 import com.jondude1.cleardash.data.Severity
 import com.jondude1.cleardash.data.VehicleState
 import com.jondude1.cleardash.data.Wheel
+import org.json.JSONObject
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -84,6 +89,44 @@ object Companion {
     private var retryJob: Job? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    // ── v3.2 per-drive state — reset in start() ──
+    private val firedReminderIds = HashSet<Long>()
+    private val warnedSpotKeys = HashSet<String>()
+    private var deerSpoken = false
+    private var fuelOfferDone = false
+    @Volatile private var fuelOfferInFlight = false
+    private var overSince = 0L
+    private var overSegment = ""
+    private val overSpokenSegments = HashSet<String>()
+    private var lastJoltSeen = 0L
+    private var speedTrail = ArrayDeque<Pair<Long, Float>>()
+    private var lastTurnGazeKey = ""
+    private var lastMilesLat: Double? = null
+    private var lastMilesLon: Double? = null
+    private var tireSnapshotDone = false
+    private var weatherSpokenCount = 0
+    private var weatherLastCheckAt = 0L
+    private var weatherLastSignature = ""
+    private var lastRestOfferAt = 0L
+    private var lastCaptureTryAt = 0L
+    @Volatile private var capturesInFlight = false
+    private var lastDigestAt = 0L
+    @Volatile private var digestInFlight = false
+
+    /** A composed ETA draft on the card, awaiting Jon's acknowledgment.
+     *  Compose-and-show only — Atlas cannot send texts (no Hermes send channel). */
+    private data class PendingEta(val name: String, val text: String, val at: Long)
+    @Volatile private var pendingEta: PendingEta? = null
+
+    /** True while the last spoken reply ended on a question awaiting an answer. */
+    @Volatile private var questionExpectant = false
+
+    /** Late-night manners window (R2-8): 22:00–05:00 local. */
+    fun lateNight(): Boolean {
+        val h = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        return h >= 22 || h < 5
+    }
+
     // Media etiquette (Jon, 2026-11-29): unprompted speech never talks over Jon's
     // audio. A gated line is held here for up to 60 s and delivered if the media
     // pauses; otherwise it's dropped — the card already conveyed it.
@@ -132,7 +175,35 @@ object Companion {
         conversationFromWake = false
         heardUtterance = false
         TripTracker.reset()
-        TripTracker.onTripEnd = { headline, sub, summary -> onTripDebrief(headline, sub, summary) }
+        TripTracker.onTripEnd = { headline, sub, summary, highlights -> onTripDebrief(headline, sub, summary, highlights) }
+        // v3.2 per-drive resets
+        HermesClient.resetDriveBrain()
+        FaceEngine.resetDrive()
+        CompanionState.roadTripMode = false
+        CompanionState.driveStartedAt = System.currentTimeMillis()
+        firedReminderIds.clear()
+        warnedSpotKeys.clear()
+        deerSpoken = false
+        fuelOfferDone = false
+        fuelOfferInFlight = false
+        overSince = 0L
+        overSegment = ""
+        overSpokenSegments.clear()
+        lastJoltSeen = 0L
+        speedTrail.clear()
+        lastTurnGazeKey = ""
+        lastMilesLat = null
+        lastMilesLon = null
+        tireSnapshotDone = false
+        weatherSpokenCount = 0
+        weatherLastCheckAt = 0L
+        weatherLastSignature = ""
+        lastRestOfferAt = 0L
+        lastCaptureTryAt = 0L
+        capturesInFlight = false
+        lastDigestAt = 0L
+        digestInFlight = false
+        pendingEta = null
 
         val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         scope = sc
@@ -185,6 +256,19 @@ object Companion {
                 delay(300_000)
             }
         }
+        // v3.2 slow loop: the watchful co-pilot — miles accumulation, place
+        // reminders, rough-road warnings, overspeed, deer o'clock, fuel-stop
+        // offers, route weather, rest stops, face reactions, memory delivery.
+        sc.launch {
+            while (isActive) {
+                try {
+                    slowTick()
+                } catch (e: Exception) {
+                    Log.w(TAG, "slowTick: ${e.message}")
+                }
+                delay(2_000)
+            }
+        }
         // Low-fuel line: once per drive at the ≤15% crossing (re-arms after a refuel).
         sc.launch {
             while (isActive) {
@@ -193,6 +277,7 @@ object Companion {
                 pendingSpeech?.let { p ->
                     when {
                         System.currentTimeMillis() > p.deadlineMs -> pendingSpeech = null
+                        lateNight() -> pendingSpeech = null // R2-8: cards only at night
                         !mediaPlaying() && !conversationActive && !CompanionState.quietDrive -> {
                             pendingSpeech = null
                             speakNow(SpeechKind.PROACTIVE, p.text)
@@ -209,6 +294,7 @@ object Companion {
                         speak(SpeechKind.PROACTIVE, "Fuel's at $fuel percent — worth a stop when you see a station.")
                     } else if (fuel > 20) {
                         fuelSpoken = false
+                        fuelOfferDone = false
                     }
                 }
                 delay(2_000)
@@ -311,6 +397,7 @@ object Companion {
 
     private fun endConversation() {
         conversationActive = false
+        questionExpectant = false
         if (CompanionState.orbState == OrbState.LISTENING || CompanionState.orbState == OrbState.THINKING) {
             CompanionState.setOrb(if (CompanionState.hermesUp) OrbState.IDLE else OrbState.OFFLINE)
         }
@@ -325,6 +412,57 @@ object Companion {
         CompanionState.bump()
         val t = text.lowercase()
         val s = DataHub.state.value
+
+        // Face (spec H): an answer to a question Atlas asked earns a nod-blink.
+        if (questionExpectant || pendingEta != null) FaceEngine.react(FaceEngine.Reaction.NOD)
+        questionExpectant = false
+
+        // ETA draft acknowledgment (R2-7, as corrected 2026-11-30): Atlas
+        // cannot send texts — Hermes has no outbound send channel — so a
+        // composed ETA is a ready-to-copy draft only. A spoken yes acknowledges
+        // the draft; nothing is ever sent and nothing ever claims to be.
+        pendingEta?.let { p ->
+            val yes = t == "yes" || t == "ok" || t == "okay" || t.startsWith("yes") ||
+                t.startsWith("yeah") || t.startsWith("yep") || t.startsWith("sure") || t.startsWith("send it")
+            val no = t == "no" || t.startsWith("no ") || t.startsWith("don't") || t.startsWith("do not")
+            when {
+                yes -> {
+                    pendingEta = null
+                    localReply(
+                        "It's on the card whenever you want it — I can't send texts yet, so it hasn't gone anywhere.",
+                        CompCard("MESSAGE TO ${p.name.uppercase()}", p.text, "Ready to use — Atlas can't send texts yet.", CardKind.INFO),
+                    )
+                    return
+                }
+                no -> {
+                    pendingEta = null
+                    localReply(
+                        "Okay — dropped it.",
+                        CompCard("MESSAGE", "Draft dropped", "The message for ${p.name} was discarded.", CardKind.INFO),
+                    )
+                    return
+                }
+                else -> pendingEta = null
+            }
+        }
+
+        // v3.2 intent parsing, resolved before the branch table.
+        val remindMatch = Regex("""remind me to (.+?) when (?:we )?(?:pass|get to|reach|arrive at|are near) (.+)""").find(t)
+        val monthNames = listOf(
+            "january", "february", "march", "april", "may", "june",
+            "july", "august", "september", "october", "november", "december",
+        )
+        val inspectionMonthFound = if (t.contains("inspection")) {
+            monthNames.indexOfFirst { t.contains(it) }.takeIf { it >= 0 }?.plus(1)
+        } else null
+        val etaWanted = (t.contains("eta") || t.contains("when i'll be there") ||
+            t.contains("when i will be there") || t.contains("when i get there") ||
+            t.contains("when we get there")) &&
+            (t.contains("tell") || t.contains("text") || t.contains("message"))
+        val etaName = if (etaWanted) {
+            Regex("""(?:tell|text|message) ([a-z]+)""").find(t)?.groupValues?.get(1)
+        } else null
+
         when {
             t.contains("be quiet") || t.contains("quiet mode") || t.contains("stay quiet") -> {
                 CompanionState.setQuiet(true)
@@ -345,6 +483,100 @@ object Companion {
                 CompanionState.bump()
                 CompanionState.setCard(CompCard("ATLAS", "Back with you", "Quiet is off for this drive.", CardKind.INFO))
                 speak(SpeechKind.EXCHANGE, "Back with you.", followUp = true)
+            }
+            // ── v3.2 intents (before the generic car-health branches so phrases
+            // like "remember this: check the battery" aren't hijacked) ──
+            t.startsWith("remember this") || t.startsWith("note this") || t.startsWith("remember that") -> {
+                val phrase = listOf("remember this", "note this", "remember that").first { t.startsWith(it) }
+                val note = text.substring(phrase.length).trim().trimStart(':', ',', ' ').ifBlank { text }
+                val place = s.roadName
+                    ?: if (s.lat != null && s.lon != null) "${"%.3f".format(s.lat)}, ${"%.3f".format(s.lon)}" else "unknown location"
+                Captures.add(note, place)
+                lastCaptureTryAt = 0L // nudge the delivery loop to try on the next tick
+                localReply(
+                    "Remembered — I'll hand it to Hermes${if (CompanionState.hermesUp) "" else " when it's back"}.",
+                    CompCard("REMEMBERED", note.take(60), "Near $place.", CardKind.INFO),
+                )
+            }
+            remindMatch != null -> {
+                createPlaceReminder(
+                    thing = remindMatch.groupValues[1].trim(),
+                    place = remindMatch.groupValues[2].trim().trimEnd('.'),
+                    repeating = t.contains("every time") || t.contains("each time"),
+                )
+            }
+            t.contains("reminder") && (t.contains("what") || t.contains("list") || t.contains("show")) -> {
+                val all = PlaceReminders.all()
+                if (all.isEmpty()) {
+                    localReply(
+                        "No place reminders set. Say: remind me to check the mailbox when we pass the farm.",
+                        CompCard("REMINDERS", "None set", "", CardKind.INFO),
+                    )
+                } else {
+                    localReply(
+                        "You have ${all.size}: " + all.joinToString("; ") { "${it.text}, near ${it.place}" } + ".",
+                        CompCard(
+                            "REMINDERS", "${all.size} set",
+                            all.joinToString(" · ") { "${it.text} @ ${it.place}" }.take(90), CardKind.INFO,
+                        ),
+                    )
+                }
+            }
+            t.contains("forget") && t.contains("reminder") -> {
+                val frag = t.substringAfter("forget").replace("the", "").replace("reminder", "")
+                    .replace("one", "").replace("that", "").trim()
+                val all = PlaceReminders.all()
+                when {
+                    frag.isBlank() && all.isNotEmpty() -> localReply(
+                        "Which one? You have: " + all.joinToString("; ") { "${it.text}, near ${it.place}" } + ".",
+                        CompCard("REMINDERS", "Which one?", all.joinToString(" · ") { it.text }.take(90), CardKind.INFO),
+                    )
+                    else -> {
+                        val removed = PlaceReminders.removeMatching(frag)
+                        localReply(
+                            if (removed != null) "Forgot it — ${removed.text}, near ${removed.place}."
+                            else "I don't have a reminder matching that.",
+                            CompCard(
+                                "REMINDERS", if (removed != null) "Removed" else "No match",
+                                removed?.let { "${it.text} @ ${it.place}" } ?: "", CardKind.INFO,
+                            ),
+                        )
+                    }
+                }
+            }
+            t.contains("oil") && (t.contains("changed") || t.contains("change") && t.contains("done")) -> {
+                Prefs.oilResetMiles = Prefs.drivenMiles
+                localReply(
+                    "Oil counter reset — good for another ${Prefs.oilThresholdMi} miles.",
+                    CompCard("MAINTENANCE", "Oil changed", "Next due in ${Prefs.oilThresholdMi} mi.", CardKind.INFO),
+                )
+            }
+            t.contains("rotat") && (t.contains("rotated") || t.contains("done") || t.contains("just")) -> {
+                Prefs.rotationResetMiles = Prefs.drivenMiles
+                localReply(
+                    "Rotation counter reset — good for another ${Prefs.rotationThresholdMi} miles.",
+                    CompCard("MAINTENANCE", "Tires rotated", "Next due in ${Prefs.rotationThresholdMi} mi.", CardKind.INFO),
+                )
+            }
+            inspectionMonthFound != null -> {
+                Prefs.inspectionMonth = inspectionMonthFound
+                val name = monthNames[inspectionMonthFound - 1].replaceFirstChar { it.uppercase() }
+                localReply(
+                    "Inspection month set to $name — I'll start mentioning it the month before.",
+                    CompCard("MAINTENANCE", "Inspection: $name", "Pennsylvania state inspection.", CardKind.INFO),
+                )
+            }
+            etaName != null -> startEtaFlow(etaName.replaceFirstChar { it.uppercase() })
+            t.contains("road trip mode") -> {
+                CompanionState.roadTripMode = true
+                localReply(
+                    "Road-trip mode on — chatter loosens up, and I'll offer a leg-stretch every couple of hours.",
+                    CompCard("ROAD TRIP", "Road-trip mode on", "Ends with the trip, or say 'that's the trip'.", CardKind.INFO),
+                )
+            }
+            t.contains("that's the trip") || t.contains("end road trip") || t.contains("end the road trip") -> {
+                CompanionState.roadTripMode = false
+                localReply("Road-trip mode off.", CompCard("ROAD TRIP", "Road-trip mode off", "", CardKind.INFO))
             }
             t.contains("code") || t.contains("check engine") || t.contains("fault") -> {
                 val dtc = dtcSpoken(s)
@@ -385,9 +617,138 @@ object Companion {
                 }
                 localReply(spoken, CompCard("WHERE YOU ARE", road ?: "Position", spoken, CardKind.INFO))
             }
+            // ── v3.2 intents, second group ──
+            t.contains("speed limit") -> {
+                val lim = s.speedLimitMph
+                val spoken = if (lim != null) "The posted limit here is $lim."
+                    else "I don't have this road's limit — the map doesn't tag one for this stretch."
+                localReply(spoken, CompCard("SPEED LIMIT", lim?.let { "$it mph" } ?: "Unknown", s.roadName ?: "", CardKind.INFO))
+            }
+            t.contains("forget") && t.contains("pothole") -> {
+                if (RoadMemory.forgetNearest(s)) {
+                    localReply(
+                        "Forgot that spot — it won't warn you again unless it keeps biting.",
+                        CompCard("ROUGH ROAD", "Spot forgotten", "", CardKind.INFO),
+                    )
+                } else {
+                    localReply(
+                        "No remembered rough spot near here.",
+                        CompCard("ROUGH ROAD", "Nothing nearby", "", CardKind.INFO),
+                    )
+                }
+            }
+            t == "what" || t == "huh" || t.contains("say again") ||
+                t.contains("didn't catch") || t.contains("did not catch") -> {
+                FaceEngine.react(FaceEngine.Reaction.CONFUSED)
+                localReply(
+                    "Sorry — say that again?",
+                    CompCard("ATLAS", "Missed that", "Say it again and I'll get it.", CardKind.INFO),
+                )
+            }
+            (t.contains("awesome") || t.contains("amazing") || t.contains("love it") ||
+                t.contains("brilliant") || t == "perfect") && t.split(Regex("\\s+")).size <= 6 -> {
+                // The one DELIGHTED trigger (spec H: rare and earned).
+                FaceEngine.react(FaceEngine.Reaction.DELIGHTED)
+                localReply("Well — thank you.", CompCard("ATLAS", "Well — thank you", "", CardKind.INFO))
+            }
+            t.startsWith("thank") && t.split(Regex("\\s+")).size <= 4 -> {
+                FaceEngine.react(FaceEngine.Reaction.CONTENT)
+                localReply("Any time.", CompCard("ATLAS", "Any time", "", CardKind.INFO))
+            }
             else -> askHermes(text)
         }
     }
+
+    /** R2-1: resolve the named place (OSM/Nominatim, biased to the car's area)
+     *  and store the reminder; honest failure when the place can't be found. */
+    private fun createPlaceReminder(thing: String, place: String, repeating: Boolean) {
+        CompanionState.setCard(CompCard("REMINDER", "Finding $place…", "", CardKind.INFO))
+        val sc = scope ?: return
+        sc.launch(Dispatchers.IO) {
+            val s = DataHub.state.value
+            val hit = PlaceReminders.resolve(place, s.lat, s.lon)
+            mainHandler.post {
+                if (hit != null) {
+                    val (hitLat, hitLon, hitName) = hit
+                    PlaceReminders.add(thing, hitName, hitLat, hitLon, repeating)
+                    localReply(
+                        "Done — I'll speak up when we pass $hitName: $thing.",
+                        CompCard(
+                            "REMINDER SET", thing,
+                            "Triggers near $hitName${if (repeating) " · every time" else ""}.", CardKind.INFO,
+                        ),
+                    )
+                } else {
+                    localReply(
+                        "I couldn't find a place called $place — want to try the town it's in?",
+                        CompCard("REMINDER", "Place not found", place, CardKind.INFO),
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * R2-7 (compose-and-show only, corrected 2026-11-30): Atlas composes the
+     * ETA text and shows it on the card, saying plainly that it can't send
+     * texts yet. With a live route the text is built from the nav ETA; without
+     * one, Hermes composes an estimate and it is labeled as one. There is NO
+     * send path — Hermes has no outbound send channel (verified on Athena).
+     */
+    private fun startEtaFlow(name: String) {
+        val s = DataHub.state.value
+        val now = System.currentTimeMillis()
+        val nav = s.nav?.takeIf { now - it.updatedAt < 5 * 60_000 }
+        val eta = nav?.eta?.takeIf { it.isNotBlank() }
+        if (eta != null) {
+            val roadState = when {
+                s.activeAlerts.isNotEmpty() -> "traffic's moving slow"
+                (s.bestSpeed ?: 0f) > 10f -> "roads are clear"
+                else -> "we're rolling"
+            }
+            val text = "Hi $name — Jon's ETA is $eta, $roadState."
+            pendingEta = PendingEta(name, text, now)
+            localReply(
+                "I can't send texts yet — but here's one ready for $name: \"$text\"",
+                CompCard("MESSAGE TO ${name.uppercase()}", text, "Ready to use — Atlas can't send texts yet.", CardKind.INFO),
+            )
+            return
+        }
+        CompanionState.setOrb(OrbState.THINKING)
+        val sc = scope ?: return
+        sc.launch(Dispatchers.IO) {
+            val reply = HermesClient.chatHermes(
+                systemPrompt(), history.toList(),
+                "Compose a very short text message to $name from Jon with his estimated arrival time. " +
+                    "There is NO navigation running, so base it on what you know and phrase it as an " +
+                    "estimate ('should be there around…'). One line, plain text, no quotes.",
+                recordDiagnostics = false,
+            )
+            mainHandler.post {
+                if (reply.isNullOrBlank()) {
+                    localReply(
+                        "No route running, and Hermes couldn't estimate one — start navigation and ask again.",
+                        CompCard("MESSAGE", "No ETA", "Nothing composed.", CardKind.INFO),
+                    )
+                } else {
+                    val text = reply.trim()
+                    pendingEta = PendingEta(name, text, System.currentTimeMillis())
+                    localReply(
+                        "No route running, so this is an estimate — and I can't send texts yet. Here's one ready for $name: \"$text\"",
+                        CompCard(
+                            "MESSAGE TO ${name.uppercase()}", "$text (estimate)",
+                            "Ready to use — Atlas can't send texts yet.", CardKind.INFO,
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    // NOTE (2026-11-30, verified on Athena): there is deliberately NO sendEta.
+    // Hermes has no outbound send channel (gateway platforms = api_server only,
+    // channel directory empty), so R2-7 ships compose-and-show only. Do not
+    // re-add a send attempt until a real channel exists and is verified.
 
     /**
      * Returns the media action for a short command utterance, or null when the
@@ -498,6 +859,8 @@ object Companion {
             }
             history.addLast(HermesClient.Turn(userText, reply))
             while (history.size > 6) history.removeFirst()
+            // A reply that ends on a question holds the EXPECTANT face (spec H).
+            questionExpectant = reply.trimEnd().trimEnd('.', ' ').endsWith("?")
             CompanionState.lastAtlasLine = reply
             CompanionState.bump()
             // card: headline = first sentence, sub = the rest
@@ -528,6 +891,7 @@ object Companion {
         utteranceWaiters[id] = deferred
         currentUtterance = id
         CompanionState.setOrb(OrbState.SPEAKING)
+        FaceEngine.onSentenceBoundary() // chunks ARE sentences: blink with the speech
         Voice.speak(chunk, id)
         try {
             deferred.await()
@@ -551,6 +915,9 @@ object Companion {
      */
     private fun speak(kind: SpeechKind, text: String, followUp: Boolean = false, holdIfBlocked: Boolean = true) {
         if (kind == SpeechKind.PROACTIVE) {
+            // Late-night manners (R2-8): non-essential proactive speech is
+            // cards-only between 22:00 and 05:00.
+            if (lateNight()) return
             if (CompanionState.quietDrive) return
             if (mediaPlaying()) {
                 if (holdIfBlocked) {
@@ -571,6 +938,7 @@ object Companion {
         currentUtteranceFollowUp = followUp
         if (Voice.ttsReady) {
             CompanionState.setOrb(OrbState.SPEAKING)
+            FaceEngine.onSentenceBoundary() // the face blinks in time with speech (spec H)
             Voice.speak(text, id, safety = kind == SpeechKind.SAFETY)
         } else {
             // No TTS (yet): queue it in Voice and treat the line as done shortly,
@@ -632,6 +1000,27 @@ object Companion {
         }
         val nav = s.nav?.takeIf { now - it.updatedAt < 5 * 60_000 }
         if (nav != null && nav.instruction.isNotBlank()) parts += "Next: ${nav.instruction}."
+
+        // v3.2 greeting slots — at most two extras, in priority order: a new
+        // pending code (F-3), maintenance (R2-4), battery prophecy (R3-2),
+        // one medical-chart trend (F-4). Late night: the greeting stays
+        // minimal — daypart and fuel only (R2-8).
+        if (lateNight()) {
+            val minimal = mutableListOf(parts.first())
+            s.obd.fuelPct?.let { minimal += "Fuel's at $it%." }
+            parts.clear()
+            parts.addAll(minimal)
+        } else {
+            val extras = mutableListOf<String>()
+            val knownCodes = s.obd.dtcs.map { it.code }.toSet()
+            FullSight.drainPendingNotes()
+                .firstOrNull { note -> knownCodes.none { note.contains(it) } }
+                ?.let { extras += it }
+            Maintenance.evaluate()?.let { extras += it }
+            if (extras.size < 2) BatteryHealth.evaluate()?.let { extras += it }
+            if (extras.size < 2) MedChart.evaluate()?.let { extras += it }
+            parts.addAll(extras.take(2))
+        }
 
         val text = parts.joinToString(" ")
         CompanionState.lastAtlasLine = text
@@ -695,7 +1084,14 @@ object Companion {
             val miles = navDistanceMiles(navSoon.distance)
             if (miles != null && miles < 0.3) return
         }
-        if (now - lastChatterAt < 240_000L) return // ~4-minute cap between attempts
+        // Cadence: ~4 min normally; doubled late at night (R2-8); ~2.5 min in
+        // road-trip mode (R3-3).
+        val chatterIntervalMs = when {
+            CompanionState.roadTripMode -> 150_000L
+            lateNight() -> 480_000L
+            else -> 240_000L
+        }
+        if (now - lastChatterAt < chatterIntervalMs) return
         val road = s.roadName
         val roadChanged = road != null && road != lastChatterRoad
         val moved = if (lastChatterLat != null && lastChatterLon != null) {
@@ -723,7 +1119,13 @@ object Companion {
             ${if (road != null) "The road he's on is $road." else "The road name is unknown — key the fact to the coordinates: the town, township or area he's passing through."}
             ${if (navStreet != null) "Navigation says: $navStreet." else ""}
             Give ONE interesting fact tied to this exact position — this road, this town or area, a landmark
-            he's passing, the geography, the local history — in at most two short sentences, conversational
+            he's passing, the geography, the local history — ${
+                when {
+                    CompanionState.roadTripMode -> "in up to three sentences with a little more color; there's a passenger along for the ride"
+                    lateNight() -> "in ONE short sentence; it's late and he's tired"
+                    else -> "in at most two short sentences"
+                }
+            }, conversational
             co-pilot tone, plain spoken words, no markdown. Already mentioned this drive: $used — pick
             something different. If you don't know anything specific and true about this exact place, reply
             with exactly PASS and nothing else. Never invent a fact.
@@ -745,6 +1147,7 @@ object Companion {
                 val subject = road ?: "${"%.2f".format(lat)}, ${"%.2f".format(lon)}"
                 usedChatterSubjects += subject
                 usedChatterSubjects += reply.take(48)
+                TripTracker.noteFact()
                 CompanionState.lastAtlasLine = reply
                 CompanionState.bump()
                 val cut = reply.indexOf(". ").let { if (it in 1..120) it + 1 else minOf(reply.length, 90) }
@@ -787,8 +1190,8 @@ object Companion {
         if (!CompanionState.hermesUp) return
         val sc = scope ?: return
         sc.launch(Dispatchers.IO) {
-            val reply = HermesClient.chat(
-                "You are Atlas, answering for a car dashboard orbit label. Reply with ONLY a home status of at most three words, in caps — for example ALL LOCKED, JENNA HOME, LIGHTS ON, DOOR OPEN. No punctuation, no explanation. If you do not know the home status, reply with exactly —",
+            val reply = HermesClient.chatHermes(
+                "You are Atlas, answering for a car dashboard status label. Reply with ONLY a home status of at most three words, in caps — for example ALL LOCKED, JENNA HOME, LIGHTS ON, DOOR OPEN. No punctuation, no explanation. If you do not know the home status, reply with exactly —",
                 emptyList(),
                 "Home status, three words max.",
                 recordDiagnostics = false,
@@ -801,15 +1204,339 @@ object Companion {
         }
     }
 
-    /** TripTracker finished a real trip: card + one spoken line (PROACTIVE rules). */
-    private fun onTripDebrief(headline: String, sub: String, summary: String) {
-        Prefs.lastTripSummary = summary
+    /** TripTracker finished a real trip: card + spoken debrief (PROACTIVE rules).
+     *  In road-trip mode the debrief goes long-form with the drive's highlights (R3-3). */
+    private fun onTripDebrief(headline: String, sub: String, summary: String, highlights: List<String>) {
+        val roadTrip = CompanionState.roadTripMode
+        CompanionState.roadTripMode = false // arrival / service stop ends road-trip mode
+        TripTracker.lastTripMpg?.let { MedChart.recordTripMpg(it) } // F-4 fuel-economy sample
+        val spokenBase = "That's the trip: $headline." + if (sub.isNotEmpty()) " $sub." else ""
+        val spoken = if (roadTrip && highlights.isNotEmpty()) {
+            spokenBase + " " + highlights.joinToString(". ") + "."
+        } else spokenBase
+        Prefs.lastTripSummary = spoken
         Prefs.lastTripAt = System.currentTimeMillis()
-        CompanionState.setCard(CompCard("TRIP", headline, sub, CardKind.INFO))
-        val spoken = "That's the trip: $headline." + if (sub.isNotEmpty()) " $sub." else ""
+        val cardSub = if (roadTrip && highlights.isNotEmpty()) highlights.joinToString(" · ") else sub
+        CompanionState.setCard(CompCard("TRIP", headline, cardSub, CardKind.INFO))
         // PROACTIVE: Quiet reduces this to the card alone; the media gate holds
         // or drops the line — the card already conveyed it either way.
         speak(SpeechKind.PROACTIVE, spoken)
+        FaceEngine.react(FaceEngine.Reaction.CONTENT)
+    }
+
+    // ───────────────────────── v3.2 slow loop ─────────────────────────
+
+    /** One 2-second watch tick for everything v3.2 added. Cheap checks inline;
+     *  network work launches onto IO and guards itself against re-entry. */
+    private fun slowTick() {
+        val s = DataHub.state.value
+        val now = System.currentTimeMillis()
+        val speed = s.bestSpeed ?: 0f
+
+        // Face held states (spec H): safety holds the ALERT face; a pending
+        // yes/no holds EXPECTANT (via base pose); late night / long drives tire him.
+        FaceEngine.alertHeld = s.activeAlerts.any { it.severity == Severity.CRITICAL }
+        FaceEngine.expectantHeld = pendingEta != null || questionExpectant
+        FaceEngine.tiredHeld = lateNight() ||
+            now - CompanionState.driveStartedAt > 150 * 60_000L
+
+        // Maintenance odometer: accumulate GPS miles across the whole drive.
+        if (s.gpsOk && s.lat != null && s.lon != null) {
+            val pLat = lastMilesLat
+            val pLon = lastMilesLon
+            if (pLat != null && pLon != null) {
+                val seg = Geo.distanceM(s.lat, s.lon, pLat, pLon)
+                if (seg in 3.0..500.0) Prefs.drivenMiles = Prefs.drivenMiles + (seg / 1609.34).toFloat()
+            }
+            lastMilesLat = s.lat
+            lastMilesLon = s.lon
+        }
+
+        // Rough-road memory consumes jolts; a fresh jolt also startles the face.
+        RoadMemory.onTick(s)
+        if (s.lastJoltAt != 0L && s.lastJoltAt != lastJoltSeen) {
+            lastJoltSeen = s.lastJoltAt
+            if (speed > 10f) FaceEngine.react(FaceEngine.Reaction.STARTLE)
+        }
+        // Approaching a known rough spot: one warning per spot per drive.
+        if (speed > 15f) {
+            val spot = RoadMemory.approaching(s)
+            if (spot != null) {
+                val key = RoadMemory.keyOf(spot)
+                if (warnedSpotKeys.add(key)) {
+                    CompanionState.setCard(CompCard("ROUGH ROAD", "Bad pothole coming up", "A spot this car remembers, just ahead.", CardKind.INFO))
+                    FaceEngine.react(FaceEngine.Reaction.GLANCE_DOWN)
+                    speak(SpeechKind.PROACTIVE, "Bad pothole coming up — this car remembers this spot.")
+                }
+            }
+        }
+
+        // Strong acceleration: the face lifts, briefly (FaceEngine cools it down).
+        speedTrail.addLast(now to speed)
+        while (speedTrail.size > 3) speedTrail.removeFirst()
+        if (speedTrail.size == 3) {
+            val (t0, v0) = speedTrail.first()
+            if (now - t0 in 2_000..6_000 && speed - v0 >= 8f && speed > 25f) {
+                FaceEngine.react(FaceEngine.Reaction.ACCEL_LIFT)
+            }
+        }
+
+        // Nav turn: the eyes commit to the direction before the callout.
+        val nav = s.nav?.takeIf { now - it.updatedAt < 5 * 60_000 }
+        if (nav != null && nav.instruction.isNotBlank()) {
+            val miles = navDistanceMiles(nav.distance)
+            val dir = when {
+                nav.instruction.contains("left", ignoreCase = true) -> FaceEngine.Reaction.TURN_LEFT
+                nav.instruction.contains("right", ignoreCase = true) -> FaceEngine.Reaction.TURN_RIGHT
+                else -> null
+            }
+            val key = nav.instruction + "|" + s.roadName
+            if (dir != null && miles != null && miles in 0.03..0.3 && key != lastTurnGazeKey) {
+                lastTurnGazeKey = key
+                FaceEngine.react(dir)
+            }
+        }
+
+        // Overspeed (G-3): >7 over for >10 s → one calm line per segment per
+        // drive; re-arms when speed falls back near the limit.
+        val limit = s.speedLimitMph
+        if (limit != null) {
+            val segKey = (s.speedLimitWayId?.toString() ?: s.roadName) + "|" + limit
+            when {
+                speed > limit + 7 -> {
+                    if (overSegment != segKey) {
+                        overSegment = segKey
+                        overSince = now
+                    } else if (overSince == 0L) {
+                        overSince = now
+                    }
+                    if (overSince != 0L && now - overSince > 10_000 && segKey !in overSpokenSegments) {
+                        overSpokenSegments += segKey
+                        CompanionState.setCard(CompCard("SPEED", "Limit's $limit through here", "Posted limit for this stretch of ${s.roadName ?: "road"}.", CardKind.INFO))
+                        speak(SpeechKind.PROACTIVE, "Limit's $limit through here.")
+                    }
+                }
+                speed < limit + 2 -> {
+                    overSpokenSegments.remove(segKey)
+                    if (overSegment == segKey) {
+                        overSegment = ""
+                        overSince = 0L
+                    }
+                }
+                else -> overSince = 0L
+            }
+        }
+
+        // Place reminders (R2-1).
+        PlaceReminders.checkTrigger(s, firedReminderIds)?.let { r ->
+            firedReminderIds += r.id
+            if (!r.repeating) PlaceReminders.remove(r.id)
+            CompanionState.setCard(CompCard("REMINDER", r.text, "You asked to be reminded near ${r.place}.", CardKind.INFO))
+            speak(SpeechKind.PROACTIVE, "Reminder: ${r.text}. We're passing ${r.place}.")
+        }
+
+        // Deer o'clock (R2-6).
+        if (!deerSpoken && speed > 10f && s.lat != null && s.lon != null) {
+            val cal = Calendar.getInstance()
+            val month = cal.get(Calendar.MONTH)
+            val day = cal.get(Calendar.DAY_OF_MONTH)
+            val inSeason = (month == Calendar.OCTOBER) ||
+                (month == Calendar.NOVEMBER) ||
+                (month == Calendar.DECEMBER && day <= 15)
+            val lim = s.speedLimitMph
+            val rural = lim != null && lim >= 35 && !(s.roadName?.startsWith("I-") ?: false)
+            if (inSeason && rural) {
+                Solar.sunTimes(s.lat, s.lon, cal)?.let { (rise, set) ->
+                    val nowMin = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+                    if (kotlin.math.abs(nowMin - rise) <= 60 || kotlin.math.abs(nowMin - set) <= 60) {
+                        deerSpoken = true
+                        CompanionState.setCard(CompCard("DEER", "Deer are moving this hour", "Dawn/dusk in deer season — especially along the creek bottoms.", CardKind.INFO))
+                        speak(SpeechKind.PROACTIVE, "Deer are moving this hour — especially along the creek bottoms.")
+                    }
+                }
+            }
+        }
+
+        // Fuel-stop intelligence (R2-3): once per low-fuel episode.
+        val fuel = s.obd.fuelPct
+        if (fuel != null && fuel <= 15 && !fuelOfferDone && !fuelOfferInFlight && speed > 10f) {
+            fuelOfferDone = true
+            fuelOfferInFlight = true
+            val sc = scope
+            sc?.launch(Dispatchers.IO) {
+                try {
+                    offerFuelStop(s)
+                } finally {
+                    fuelOfferInFlight = false
+                }
+            }
+        }
+
+        // Route weather (R2-5): drives over 15 min (or a nav destination),
+        // first check early, then ~every 20 min; speaks only on a material
+        // change, at most twice a drive.
+        val weatherDue = if (weatherLastCheckAt == 0L) {
+            TripTracker.activeMinutes >= 15 || (nav != null && TripTracker.activeMinutes >= 3)
+        } else {
+            now - weatherLastCheckAt > 20 * 60_000L
+        }
+        if ((TripTracker.activeMinutes >= 15 || nav != null) && CompanionState.hermesUp &&
+            weatherSpokenCount < 2 && weatherDue
+        ) {
+            weatherLastCheckAt = now
+            val sc = scope
+            sc?.launch(Dispatchers.IO) { checkRouteWeather() }
+        }
+
+        // Road-trip rest stops (R3-3): an offer every ~45 min past the 2 h mark.
+        if (CompanionState.roadTripMode && TripTracker.activeMinutes >= 120 &&
+            now - lastRestOfferAt > 45 * 60_000L && speed > 30f
+        ) {
+            lastRestOfferAt = now
+            CompanionState.setCard(CompCard("ROAD TRIP", "Two hours in", "Worth stretching your legs at the next rest stop?", CardKind.INFO))
+            speak(SpeechKind.PROACTIVE, "Two hours in — worth stretching your legs at the next rest stop?")
+        }
+
+        // Tire snapshot for leak-rate trends (F-4): once per drive, when fresh.
+        if (!tireSnapshotDone) {
+            val fresh = Wheel.entries.mapNotNull { w ->
+                s.tires[w]?.takeIf { now - it.seenAt < 10 * 60_000 }?.let { w to it.psi }
+            }
+            if (fresh.size >= 2) {
+                tireSnapshotDone = true
+                MedChart.snapshotTires(fresh.toMap())
+            }
+        }
+
+        // ETA confirmations expire quietly after a minute.
+        pendingEta?.let { if (now - it.at > 60_000) pendingEta = null }
+
+        // Remember-this delivery (R2-2): Hermes is memory of record.
+        if (!capturesInFlight && CompanionState.hermesUp && Captures.pending().isNotEmpty() &&
+            now - lastCaptureTryAt > 120_000L
+        ) {
+            lastCaptureTryAt = now
+            capturesInFlight = true
+            val sc = scope
+            sc?.launch(Dispatchers.IO) {
+                try {
+                    Captures.deliverPending()
+                } finally {
+                    capturesInFlight = false
+                }
+            }
+        }
+
+        // Car digest to Hermes (F-5): capability map + trends + code history.
+        if (!digestInFlight && CompanionState.hermesUp && now - lastDigestAt > 600_000L) {
+            lastDigestAt = now
+            digestInFlight = true
+            val sc = scope
+            sc?.launch(Dispatchers.IO) {
+                try {
+                    val chart = MedChart.chartLines().joinToString(" ")
+                    HermesClient.chatHermes(
+                        "You are Atlas's memory ingest. Store this car digest in long-term memory, then reply with exactly SAVED.",
+                        emptyList(),
+                        FullSight.digestText() + if (chart.isNotBlank()) " Trends: $chart" else "",
+                        recordDiagnostics = false,
+                    )
+                } finally {
+                    digestInFlight = false
+                }
+            }
+        }
+    }
+
+    /** R2-3: find a fuel station roughly ahead on the route and offer it once. */
+    private fun offerFuelStop(s: VehicleState) {
+        val lat = s.lat ?: return
+        val lon = s.lon ?: return
+        val heading = s.headingDeg?.toDouble()
+        // look ~1.2 mi ahead along the heading (or right here without one)
+        val aheadLat: Double
+        val aheadLon: Double
+        if (heading != null) {
+            val dLat = Math.cos(Math.toRadians(heading)) * 1.2 / 69.0
+            val dLon = Math.sin(Math.toRadians(heading)) * 1.2 / (69.0 * kotlin.math.cos(Math.toRadians(lat)))
+            aheadLat = lat + dLat
+            aheadLon = lon + dLon
+        } else {
+            aheadLat = lat
+            aheadLon = lon
+        }
+        val q = "[out:json][timeout:10];node(around:3200,$aheadLat,$aheadLon)[amenity=fuel];out tags 12;"
+        val r = try {
+            Net.request(
+                "https://overpass-api.de/api/interpreter", method = "POST",
+                headers = mapOf("Content-Type" to "application/x-www-form-urlencoded"),
+                body = "data=${Net.enc(q)}", timeoutMs = 12_000,
+            )
+        } catch (_: Exception) {
+            return
+        }
+        if (r.code != 200) return
+        val els = try { JSONObject(r.body).optJSONArray("elements") } catch (_: Exception) { null } ?: return
+        var bestName: String? = null
+        var bestDist = Double.MAX_VALUE
+        for (i in 0 until els.length()) {
+            val el = els.getJSONObject(i)
+            val eLat = el.optDouble("lat", Double.NaN)
+            val eLon = el.optDouble("lon", Double.NaN)
+            if (eLat.isNaN() || eLon.isNaN()) continue
+            val d = Geo.distanceM(lat, lon, eLat, eLon)
+            if (d > 4828) continue // >3 mi: not an offer
+            if (heading != null) {
+                val bearing = Math.toDegrees(kotlin.math.atan2(
+                    Math.sin(Math.toRadians(eLon - lon)) * kotlin.math.cos(Math.toRadians(eLat)),
+                    kotlin.math.cos(Math.toRadians(lat)) * kotlin.math.sin(Math.toRadians(eLat)) -
+                        kotlin.math.sin(Math.toRadians(lat)) * kotlin.math.cos(Math.toRadians(eLat)) *
+                        kotlin.math.cos(Math.toRadians(eLon - lon)),
+                ))
+                var diff = kotlin.math.abs(((bearing - heading) % 360 + 360) % 360)
+                if (diff > 180) diff = 360 - diff
+                if (diff > 75) continue // behind us or well off-route: no U-turn offers
+            }
+            if (d < bestDist) {
+                bestDist = d
+                val tags = el.optJSONObject("tags")
+                bestName = tags?.optString("name")?.takeIf { it.isNotBlank() }
+                    ?: tags?.optString("brand")?.takeIf { it.isNotBlank() }
+                    ?: tags?.optString("operator")?.takeIf { it.isNotBlank() }
+                    ?: "A gas station"
+            }
+        }
+        val name = bestName ?: return
+        val miles = bestDist / 1609.34
+        val distText = if (miles < 0.15) "just ahead" else "in ${"%.1f".format(miles)} miles"
+        CompanionState.setCard(CompCard("FUEL STOP", "$name $distText", "Fuel's low — this one's on the way.", CardKind.INFO))
+        speak(SpeechKind.PROACTIVE, "$name $distText — worth the stop?")
+    }
+
+    /** R2-5: ask Hermes (memory of record for weather context) about what's ahead. */
+    private fun checkRouteWeather() {
+        val s = DataHub.state.value
+        val road = s.roadName ?: "an unnamed road"
+        val navLine = s.nav?.takeIf { System.currentTimeMillis() - it.updatedAt < 5 * 60_000 }
+            ?.instruction?.takeIf { it.isNotBlank() }?.let { " Navigation: $it." } ?: ""
+        val reply = HermesClient.chatHermes(
+            "You are Atlas, the car companion, checking weather ahead on a drive. Reply with ONE short " +
+                "spoken line ONLY if there is a material weather change the driver is heading INTO in the " +
+                "next 30 minutes — rain starting around a named town, temperatures crossing freezing, fog, " +
+                "a wind advisory. Name the place and rough timing. If conditions are static or you don't " +
+                "know, reply with exactly NONE.",
+            emptyList(),
+            "Driving on $road at ${(s.bestSpeed ?: 0f).roundToInt()} mph, position ${s.lat?.let { "%.2f".format(it) }}, ${s.lon?.let { "%.2f".format(it) }}.$navLine Weather ahead?",
+            recordDiagnostics = false,
+        ) ?: return
+        val clean = reply.trim()
+        if (clean.equals("NONE", ignoreCase = true) || clean.isBlank()) return
+        val signature = clean.take(48)
+        if (signature == weatherLastSignature) return // same story — not news twice
+        weatherLastSignature = signature
+        weatherSpokenCount++
+        CompanionState.setCard(CompCard("WEATHER AHEAD", clean.take(90), "On this route, shortly.", CardKind.INFO))
+        speak(SpeechKind.PROACTIVE, clean)
     }
 
     // ───────────────────────── proactive alerts ─────────────────────────
@@ -818,6 +1545,9 @@ object Companion {
         if (!seenAlertKeys.add(a.key)) return // first firing per key per drive only
         val safety = a.severity == Severity.CRITICAL ||
             a.key == "charging" || a.key == "coolant" || a.key.startsWith("tire_leak_")
+        // Face (spec H): warnings pull the eyes down toward the relevant pill;
+        // safety alerts hold the ALERT pose via FaceEngine.alertHeld.
+        if (!safety) FaceEngine.react(FaceEngine.Reaction.GLANCE_DOWN)
         CompanionState.setCard(
             CompCard(
                 "ALERT", a.title, a.message, CardKind.ALERT,
@@ -846,7 +1576,7 @@ object Companion {
             retryJob = sc.launch {
                 while (isActive) {
                     delay(30_000)
-                    if (HermesClient.ping()) {
+                    if (HermesClient.pingBrain()) {
                         CompanionState.hermesUp = true
                         CompanionState.bump()
                         if (CompanionState.orbState == OrbState.OFFLINE) CompanionState.setOrb(OrbState.IDLE)

@@ -21,6 +21,7 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.util.UUID
+import kotlin.math.roundToInt
 
 /** An ELM327-style adapter link: send a command, read text up to the '>' prompt. */
 interface ElmLink {
@@ -236,8 +237,33 @@ class ObdSource(private val context: Context) {
     }
 
     private suspend fun poll(link: ElmLink, addr: String) {
+        // Full-sight census (F-1): once ever (or when Setup asks for a re-scan),
+        // enumerate everything the car offers before settling into polling.
+        DataHub.update { it.copy(censusCount = FullSight.capabilityCount()) }
+        if (FullSight.censusNeeded() || Prefs.censusRequested) {
+            status("Mapping everything the car offers…", true)
+            try {
+                runCensus(link)
+            } catch (e: Exception) {
+                Log.w("OBD", "census failed: ${e.message}")
+            }
+            status("Connected", true)
+        }
+
         var tick = 0
         var failures = 0
+        // v3.2 trackers
+        var crankMin: Float? = null
+        var wasRunning = false
+        var restVoltageSampled = false
+        var warmStartAt = 0L
+        var warmDone = false
+        var prevCodeSet = emptySet<String>()
+        var misfireSampled = false
+        val extValues = LinkedHashMap<String, String>()
+        val wheelRaw = HashMap<String, Float>()
+        var extFastIdx = 0
+        var extSlowIdx = 0
         while (true) {
             if (Prefs.obdAddress != addr) return // adapter changed in settings
             val fast = mutableMapOf<String, String>()
@@ -250,6 +276,27 @@ class ObdSource(private val context: Context) {
             if (failures >= 6) throw IOException("no response")
             o = o.copy(rpm = rpm ?: o.rpm, speedMph = spdKmh?.let { Math.round(it * 0.621371f) } ?: o.speedMph)
 
+            // Crank watch (R3-2): while the engine is off, sample voltage every
+            // tick and keep the minimum; the dip IS the crank signature. When
+            // the engine catches, commit the record.
+            if (rpm == null || rpm == 0) {
+                val rv = Regex("""(\d{1,2}\.\d)""").find(link.send("ATRV"))?.value?.toFloatOrNull()
+                if (rv != null) {
+                    if (!restVoltageSampled) {
+                        restVoltageSampled = true
+                        MedChart.recordRestVoltage(rv)
+                    }
+                    if (crankMin == null || rv < crankMin!!) crankMin = rv
+                }
+                wasRunning = false
+            } else if (rpm > 400) {
+                if (!wasRunning && crankMin != null) {
+                    FullSight.recordCrank(crankMin!!, o.coolantF ?: o.intakeF)
+                    crankMin = null
+                }
+                wasRunning = true
+            }
+
             if (tick % 5 == 0) {
                 o = o.copy(
                     coolantF = pid(link.send("0105"), "05")?.let { cToF(it[0] - 40f) } ?: o.coolantF,
@@ -257,6 +304,15 @@ class ObdSource(private val context: Context) {
                     intakeF = pid(link.send("010F"), "0F")?.let { cToF(it[0] - 40f) } ?: o.intakeF,
                     voltage = Regex("""(\d{1,2}\.\d)""").find(link.send("ATRV"))?.value?.toFloatOrNull() ?: o.voltage,
                 )
+                // Warm-up duration (F-4): cold start → fully warm, once per drive.
+                val cf = o.coolantF
+                if (!warmDone && cf != null) {
+                    if (cf < 120f && warmStartAt == 0L) warmStartAt = System.currentTimeMillis()
+                    if (cf >= 175f && warmStartAt != 0L) {
+                        warmDone = true
+                        MedChart.recordWarmup(((System.currentTimeMillis() - warmStartAt) / 1000).toInt())
+                    }
+                }
             }
             if (tick % 15 == 0) {
                 o = o.copy(
@@ -265,22 +321,207 @@ class ObdSource(private val context: Context) {
                     ltft = pid(link.send("0107"), "07")?.let { (it[0] - 128) * 100f / 128f } ?: o.ltft,
                 )
             }
-            // Fault codes (stored mode 03 + pending mode 07) about every 30 s of polling.
+            // Fault depth (F-3) about every 30 s of polling: stored (03),
+            // pending (07), permanent (0A), I/M readiness (PID 01 + 41), and a
+            // freeze frame captured the moment a code first appears.
             // Read-only: ClearDash never sends mode 04 (code clearing).
             if (tick % 200 == 0) {
                 val stored = Dtcs.parse(link.send("03"), "43", pending = false)
                 val pending = Dtcs.parse(link.send("07"), "47", pending = true)
-                if (stored != null || pending != null) {
-                    val s = stored ?: o.dtcs.filter { !it.pending }
+                val permanent = Dtcs.parse(link.send("0A"), "4A", pending = false)
+                if (stored != null || pending != null || permanent != null) {
+                    val s = ((stored ?: o.dtcs.filter { !it.pending }) + (permanent ?: emptyList()))
+                        .distinctBy { it.code }
                     val p = (pending ?: o.dtcs.filter { it.pending })
                         .filter { pd -> s.none { it.code == pd.code } }
-                    o = o.copy(dtcs = s + p)
+                    val merged = s + p
+                    // New codes: freeze-frame capture + a greeting-slot note for
+                    // pending ones (F-3: calm, not a mid-drive alarm).
+                    val newOnes = merged.filter { it.code !in prevCodeSet }
+                    if (prevCodeSet.isNotEmpty() || tick == 0) {
+                        for (d in newOnes) {
+                            captureFreezeFrame(link, d)
+                            if (d.pending) {
+                                FullSight.addPendingNote(
+                                    "New pending code ${d.code} — ${d.description.lowercase()}."
+                                )
+                            }
+                        }
+                    }
+                    prevCodeSet = merged.map { it.code }.toSet()
+                    o = o.copy(dtcs = merged)
+                }
+                val r01 = pid(link.send("0101"), "01")
+                if (r01 != null) {
+                    val r41 = pid(link.send("0141"), "41")
+                    FullSight.recordReadiness(r01, r41)
+                }
+            }
+            // Misfire counters (Mode 06), once per drive — deltas are the signal.
+            if (tick == 300 && !misfireSampled) {
+                misfireSampled = true
+                parseMisfires(link.send("06"))?.let { MedChart.recordMisfireTotal(it) }
+            }
+            // Extended telemetry (F-2): verified-fast candidates rotate through
+            // a slot every 3rd tick (ELM bandwidth is the honest limit — this
+            // lands ≈1 Hz per stream, not the 5 Hz of a wired bus); candidate
+            // promotion sampling + verified-slow values every 40th tick.
+            if (tick % 3 == 0) {
+                val fastCands = FullSight.verifiedCandidates().filter { it.fast }
+                if (fastCands.isNotEmpty()) {
+                    val cand = fastCands[extFastIdx++ % fastCands.size]
+                    sampleExtended(link, cand, extValues, wheelRaw)
+                }
+            }
+            if (tick % 40 == 0) {
+                val slowCands = FullSight.CANDIDATES.filter {
+                    !it.fast && FullSight.candidateStatus(it.name) != "absent"
+                }
+                if (slowCands.isNotEmpty()) {
+                    sampleExtended(link, slowCands[extSlowIdx++ % slowCands.size], extValues, wheelRaw)
+                }
+                DataHub.update {
+                    it.copy(
+                        extended = extValues.toMap(),
+                        censusCount = FullSight.capabilityCount(),
+                    )
                 }
             }
             DataHub.update { it.copy(obd = o.copy(connected = true, status = "Connected")) }
             tick++
             delay(150)
         }
+    }
+
+    /** One extended-PID sample: decode → plausibility gate → publish if verified. */
+    private suspend fun sampleExtended(
+        link: ElmLink,
+        cand: FullSight.Candidate,
+        extValues: MutableMap<String, String>,
+        wheelRaw: MutableMap<String, Float>,
+    ) {
+        val data = mode22Data(link.send("22${cand.pid}"), cand.pid) ?: run {
+            if (FullSight.candidateStatus(cand.name) == "unknown") {
+                FullSight.recordProbe(cand.name, false)
+            }
+            return
+        }
+        if (FullSight.candidateStatus(cand.name) == "unknown") {
+            FullSight.recordProbe(cand.name, true)
+        }
+        val v = FullSight.sampleCandidate(cand, data) ?: return
+        extValues[cand.name] = FullSight.formatValue(cand, v)
+        if (cand.name.startsWith("Wheel speed")) {
+            wheelRaw[cand.name] = v
+            if (wheelRaw.size == 4) {
+                val spread = (wheelRaw.values.maxOrNull() ?: 0f) - (wheelRaw.values.minOrNull() ?: 0f)
+                extValues["Wheel speed spread"] = "${(spread * 10).roundToInt() / 10f} km/h"
+            }
+        }
+    }
+
+    /** Freeze frame for a brand-new code: which code, at what RPM/speed/coolant. */
+    private suspend fun captureFreezeFrame(link: ElmLink, d: Dtc) {
+        try {
+            link.send("020200") // frame 0, PID 02 = the code that set the frame
+            val rpm = freezeBytes(link.send("020C00"), "0C")?.takeIf { it.size >= 2 }
+                ?.let { (it[0] * 256 + it[1]) / 4 }
+            val spd = freezeBytes(link.send("020D00"), "0D")?.get(0)?.let { Math.round(it * 0.621371f) }
+            val cool = freezeBytes(link.send("020500"), "05")?.get(0)?.let { cToF(it - 40f).roundToInt() }
+            val parts = mutableListOf<String>()
+            rpm?.let { parts += "$it RPM" }
+            spd?.let { parts += "$it mph" }
+            cool?.let { parts += "coolant $it°F" }
+            FullSight.recordFreezeFrame(
+                d.code,
+                if (parts.isEmpty()) "captured when the code appeared" else "at " + parts.joinToString(", "),
+            )
+        } catch (_: Exception) {
+        }
+    }
+
+    /** Mode 02 replies are "42 <pid> <frame> <data…>" — returns the data bytes. */
+    private fun freezeBytes(reply: String?, pidHex: String): IntArray? {
+        if (reply == null) return null
+        val clean = reply.uppercase().replace(Regex("[^0-9A-F]"), "")
+        val i = clean.indexOf("42$pidHex")
+        if (i < 0) return null
+        val hex = clean.substring(i + 4)
+        val bytes = hex.chunked(2).filter { it.length == 2 }.mapNotNull { it.toIntOrNull(16) }
+        return if (bytes.size >= 2) bytes.drop(1).toIntArray() else null // drop the frame byte
+    }
+
+    /** Mode 06 misfire totals: TIDs A2–A5 = per-cylinder current counts. */
+    private fun parseMisfires(reply: String?): Int? {
+        if (reply == null) return null
+        val clean = reply.uppercase().replace(Regex("[^0-9A-F]"), "")
+        val i = clean.indexOf("46")
+        if (i < 0) return null
+        val hex = clean.substring(i + 2)
+        val bytes = hex.chunked(2).filter { it.length == 2 }.mapNotNull { it.toIntOrNull(16) }
+        var total = 0
+        var found = false
+        var j = 0
+        // Each Mode 06 record: TID(1) + CID(1) + value(2) + min(2) + max(2) = 8 bytes.
+        while (j + 7 < bytes.size) {
+            val tid = bytes[j]
+            if (tid in 0xA2..0xA5) {
+                total += (bytes[j + 2] shl 8) or bytes[j + 3]
+                found = true
+            }
+            j += 8
+        }
+        return if (found) total else null
+    }
+
+    /**
+     * The full-sight census (F-1): Mode 01 support bitmasks → the set of offered
+     * PIDs → one sweep read each → Mode 22 probes for every extended candidate.
+     * Runs once (or on Setup's request); results persist in the capability map.
+     */
+    private suspend fun runCensus(link: ElmLink) {
+        val supported = sortedSetOf<Int>()
+        var base = 0x00
+        while (base <= 0x60) {
+            val hex = "%02X".format(base)
+            val bytes = pid(link.send("01$hex", 4_000), hex) ?: break
+            if (bytes.size < 4) break
+            for (i in 0 until 32) {
+                val byte = bytes[i / 8]
+                if ((byte shr (7 - i % 8)) and 1 == 1) supported += base + i + 1
+            }
+            if (!supported.contains(base + 0x20)) break
+            base += 0x20
+        }
+        FullSight.saveStandardPids(supported)
+        // one sweep read per offered PID — presence is the census data
+        for (p in supported) {
+            if (p == 0) continue
+            try { link.send("01%02X".format(p)) } catch (_: Exception) {}
+        }
+        for (cand in FullSight.CANDIDATES) {
+            val answered = try {
+                mode22Data(link.send("22${cand.pid}"), cand.pid) != null
+            } catch (_: Exception) {
+                false
+            }
+            FullSight.recordProbe(cand.name, answered)
+        }
+        Prefs.censusRequested = false
+        DataHub.update { it.copy(censusCount = FullSight.capabilityCount()) }
+        Log.i("OBD", "Census: ${supported.size} standard PIDs; candidates: " +
+            FullSight.CANDIDATES.joinToString { "${it.name}=${FullSight.candidateStatus(it.name)}" })
+    }
+
+    /** Finds "62<pid>" in a Mode 22 ELM reply and returns the data bytes after it. */
+    private fun mode22Data(reply: String?, pidHex: String): IntArray? {
+        if (reply == null) return null
+        val clean = reply.uppercase().replace(Regex("[^0-9A-F]"), "")
+        val i = clean.indexOf("62$pidHex")
+        if (i < 0) return null
+        val hex = clean.substring(i + 2 + pidHex.length)
+        val bytes = hex.chunked(2).filter { it.length == 2 }.mapNotNull { it.toIntOrNull(16) }
+        return if (bytes.isEmpty()) null else bytes.toIntArray()
     }
 
     private fun cToF(c: Float) = c * 9f / 5f + 32f
