@@ -40,13 +40,13 @@ jobs:
       - name: Rename APK
         run: |
           mkdir -p out
-          cp app/build/outputs/apk/release/app-release.apk out/ClearDash-v1.0.${{ github.run_number }}.apk
+          cp app/build/outputs/apk/release/app-release.apk out/ClearDash-v3.0.${{ github.run_number }}.apk
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v1.0.${{ github.run_number }}
-          name: ClearDash v1.0.${{ github.run_number }}
+          tag_name: v3.0.${{ github.run_number }}
+          name: ClearDash v3.0.${{ github.run_number }}
           files: out/*.apk
           make_latest: true
           body: "Automatic build of ${{ github.sha }}"

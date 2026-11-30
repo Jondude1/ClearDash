@@ -86,4 +86,21 @@ object Prefs {
     var lastUpdateCheck: Long
         get() = sp.getLong("upd_check", 0L)
         set(v) { sp.edit().putLong("upd_check", v).apply() }
+
+    // Atlas Companion (v3)
+    /** Base URL of the Hermes gateway (OpenAI-compatible). Default: Athena over the tailnet. */
+    var hermesUrl: String
+        get() = sp.getString("hermes_url", null)?.takeIf { it.isNotBlank() } ?: "http://100.67.98.121:8642/v1"
+        set(v) = edit { putString("hermes_url", v.trim().trimEnd('/').ifEmpty { "http://100.67.98.121:8642/v1" }) }
+
+    /** When Atlas last gave the startup greeting (ms). The greeting fires at most once an hour. */
+    var lastGreetingAt: Long
+        get() = sp.getLong("last_greeting_at", 0L)
+        set(v) { sp.edit().putLong("last_greeting_at", v).apply() }
+
+    /** Synchronous stamp — the greeting gate must be durable before the greeting is spoken. */
+    fun stampGreeting(now: Long) {
+        sp.edit().putLong("last_greeting_at", now).commit()
+        _version.value++
+    }
 }

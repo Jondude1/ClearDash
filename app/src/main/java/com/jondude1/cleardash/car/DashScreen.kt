@@ -23,6 +23,7 @@ import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import com.jondude1.cleardash.R
+import com.jondude1.cleardash.companion.Companion
 import com.jondude1.cleardash.data.DataHub
 import com.jondude1.cleardash.data.MediaSource
 import com.jondude1.cleardash.render.DashMode
@@ -138,7 +139,17 @@ class DashScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback, DefaultLifecyc
     }
 
     /** Parked: a tap anywhere flips to the next view. */
-    override fun onClick(x: Float, y: Float) = step(1)
+    /**
+     * Knob press / tap: on the Companion view it is push-to-talk (start listening);
+     * on the other views a tap flips to the next view, as before.
+     */
+    override fun onClick(x: Float, y: Float) {
+        if (currentMode == DashMode.COMPANION) {
+            com.jondude1.cleardash.companion.Companion.startConversation()
+        } else {
+            step(1)
+        }
+    }
 
     private fun step(dir: Int) {
         val now = SystemClock.elapsedRealtime()
@@ -181,6 +192,7 @@ class DashScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback, DefaultLifecyc
 
     override fun onGetTemplate(): Template {
         val strip = ActionStrip.Builder()
+            .addAction(action(R.drawable.ic_act_home) { setMode(DashMode.COMPANION) })
             .addAction(action(R.drawable.ic_stat) { setMode(DashMode.DASH) })
             .addAction(action(R.drawable.ic_act_gauges) { setMode(DashMode.GAUGES) })
             .addAction(action(R.drawable.ic_act_tire) { setMode(DashMode.TIRES) })
@@ -205,6 +217,6 @@ class DashScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback, DefaultLifecyc
 
     companion object {
         /** Remembered for the session so the car reopens on the last view. */
-        @Volatile var currentMode = DashMode.DASH
+        @Volatile var currentMode = DashMode.COMPANION
     }
 }

@@ -61,6 +61,8 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import com.jondude1.cleardash.data.DataService
 import com.jondude1.cleardash.BuildConfig
+import com.jondude1.cleardash.companion.Companion
+import com.jondude1.cleardash.companion.CompanionState
 import com.jondude1.cleardash.data.DataHub
 import com.jondude1.cleardash.data.AutoSelector
 import com.jondude1.cleardash.data.Prefs
@@ -106,6 +108,7 @@ fun SetupTab() {
         PermissionsCard(recheck) { recheck++ }
         AndroidAutoCard()
         KnobCard()
+        CompanionCard()
         VehicleCard(prefsVersion)
         DevicesAutoCard(prefsVersion)
         VerifyAllCard(prefsVersion)
@@ -184,6 +187,7 @@ private fun KnobCard() {
             "Press" to "Select the highlighted button.",
             "Turn" to "Select the ✥ move button, then turn the knob to flip between Drive, Gauges and Tires.",
             "Back" to "The Back button by the knob returns to the previous screen.",
+            "Talk" to "On the Companion view, press the knob (or tap) to talk to Atlas.",
         )
         tips.forEach { (k, v) ->
             Row {
@@ -192,6 +196,48 @@ private fun KnobCard() {
             }
         }
         Hint("Parked, you can also tap the dashboard to flip views.")
+    }
+}
+
+@Composable
+private fun CompanionCard() {
+    val ctx = LocalContext.current
+    val compVersion by CompanionState.version.collectAsState()
+    var url by remember { mutableStateOf(Prefs.hermesUrl) }
+    var micGranted by remember { mutableStateOf(granted(ctx, Manifest.permission.RECORD_AUDIO)) }
+    val micLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        micGranted = ok || granted(ctx, Manifest.permission.RECORD_AUDIO)
+    }
+    // re-read the live companion state whenever it changes
+    val quiet = remember(compVersion) { CompanionState.quietDrive }
+    val orbLabel = remember(compVersion) { CompanionState.pillLabel() }
+    val hermesUp = remember(compVersion) { CompanionState.hermesUp }
+
+    SectionCard("Atlas Companion", "Atlas rides along in the car — the same Hermes brain as at home, with car manners. He greets you with real telemetry (at most once an hour), talks, brings up cards, and now and then points out something interesting about where you're driving.") {
+        StatusLine("Atlas", orbLabel.removePrefix("ATLAS · "), orbLabel.contains("AT REST") || orbLabel.contains("QUIET"))
+        StatusLine("Hermes (home)", if (hermesUp) "Reachable" else "Unreachable — Atlas keeps retrying", hermesUp)
+        StatusLine("Microphone", if (micGranted) "Allowed" else "Needed for talking to Atlas", micGranted)
+        if (!micGranted) {
+            Pill("Allow microphone") { micLauncher.launch(Manifest.permission.RECORD_AUDIO) }
+        }
+        OutlinedTextField(
+            value = url,
+            onValueChange = { url = it },
+            label = { Text("Hermes URL") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Pill("Save URL") { Prefs.hermesUrl = url }
+            Pill("Talk to Atlas (test)") { Companion.startConversation(ctx) }
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Quiet for this drive", color = C.text, fontSize = 15.sp)
+                Hint("No proactive speech — safety alerts still speak. Resets when the car starts again; you can also just say \"Atlas, be quiet.\"")
+            }
+            Switch(checked = quiet, onCheckedChange = { CompanionState.setQuiet(it) })
+        }
     }
 }
 

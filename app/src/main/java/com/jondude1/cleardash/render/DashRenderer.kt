@@ -12,6 +12,11 @@ import android.graphics.RadialGradient
 import android.graphics.RectF
 import android.graphics.Shader
 import android.graphics.Typeface
+import com.jondude1.cleardash.car.OrbRenderer
+import com.jondude1.cleardash.companion.CardKind
+import com.jondude1.cleardash.companion.Companion
+import com.jondude1.cleardash.companion.CompanionState
+import com.jondude1.cleardash.companion.OrbState
 import com.jondude1.cleardash.data.MediaInfo
 import com.jondude1.cleardash.data.Prefs
 import com.jondude1.cleardash.data.Severity
@@ -28,7 +33,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
-enum class DashMode(val title: String) { DASH("DRIVE"), GAUGES("GAUGES"), TIRES("TIRES") }
+enum class DashMode(val title: String) { COMPANION("COMPANION"), DASH("DRIVE"), GAUGES("GAUGES"), TIRES("TIRES") }
 
 /**
  * Draws every ClearDash view onto a plain Canvas — the Android Auto surface and the
@@ -79,6 +84,8 @@ class DashRenderer {
     private val ampm = SimpleDateFormat("a", Locale.US)
     private val dateFmt = SimpleDateFormat("EEEE, MMMM d", Locale.US)
 
+    private val orb = OrbRenderer()
+
     private var shownSpeed = 0f
     private var lastMode: DashMode? = null
     private var modeChangedAt = 0L
@@ -120,19 +127,37 @@ class DashRenderer {
             lastMode = mode
         }
 
-        val stripH = 9f * u
-        drawTopStrip(c, RectF(area.left, area.top, area.right, area.top + stripH), s, mode, knobHint)
+        // The Companion view draws its own header (clock · nav · Atlas pill), so it
+        // gets the whole area; the other views share the tab strip.
+        val stripH = if (mode == DashMode.COMPANION) 0f else 9f * u
+        if (mode != DashMode.COMPANION) {
+            drawTopStrip(c, RectF(area.left, area.top, area.right, area.top + stripH), s, mode, knobHint)
+        }
         val body = RectF(area.left, area.top + stripH, area.right, area.bottom)
 
         // gentle cross-fade when switching views
         val t = ((now - modeChangedAt) / 220f).coerceIn(0f, 1f)
         val save = if (t < 1f) c.saveLayerAlpha(body, (255 * t).toInt()) else -1
         when (mode) {
+            DashMode.COMPANION -> drawCompanion(c, body, s)
             DashMode.DASH -> drawDash(c, body, s)
             DashMode.GAUGES -> drawGauges(c, body, s)
             DashMode.TIRES -> drawTires(c, body, s)
         }
         if (save >= 0) c.restoreToCount(save)
+
+        // The alert banner rides on top of every view except DRIVE (which draws it
+        // inside its own panel already).
+        if (mode != DashMode.DASH) {
+            val alert = s.activeAlerts.maxByOrNull { it.severity.ordinal }
+            if (alert != null) {
+                val ay = if (mode == DashMode.COMPANION) body.top + 11.5f * u else body.top + 1f * u
+                drawAlert(
+                    c, RectF(body.left + 4.5f * u, ay, body.right - 4.5f * u, ay + 8.5f * u),
+                    alert.title, alert.message, alert.severity,
+                )
+            }
+        }
 
         // the intro dissolves into the dashboard
         if (ie < INTRO_MS) {
@@ -244,6 +269,16 @@ class DashRenderer {
             }
         }
 
+        if (mode == DashMode.GAUGES || mode == DashMode.TIRES) {
+            // Atlas rides along on the data views too: mini orb + state pill, right.
+            val pillW = drawStatePill(c, b.right - pad, b.centerY())
+            val dim = if (CompanionState.quietDrive) 0.6f else 1f
+            orb.draw(c, b.right - pad - pillW - 4.4f * u, b.centerY(), 2.3f * u,
+                CompanionState.orbState, System.currentTimeMillis(), dim)
+            text.letterSpacing = 0f
+            return
+        }
+
         // status, right aligned: green dot = that source is live, grey = it isn't
         val items = listOf(
             "GPS" to s.gpsOk,
@@ -263,6 +298,38 @@ class DashRenderer {
             rx -= w + 5.6f * u
         }
         text.letterSpacing = 0f
+    }
+
+    /** Accent color for the Atlas state pill / mini orb, by companion state. */
+    private fun stateColor(): Int = when {
+        CompanionState.quietDrive && CompanionState.orbState == OrbState.IDLE -> Color.parseColor("#5E84B8")
+        else -> orb.baseColor(CompanionState.orbState)
+    }
+
+    /**
+     * The "ATLAS · AT REST" pill: dark chip, thin border and text in the state color.
+     * Right edge at [right], vertically centered on [cy]. Returns the pill's width.
+     */
+    private fun drawStatePill(c: Canvas, right: Float, cy: Float): Float {
+        val label = CompanionState.pillLabel()
+        val col = stateColor()
+        text.typeface = medium
+        text.textSize = 2.7f * u
+        text.letterSpacing = 0.16f
+        val tw = text.measureText(label)
+        val w = tw + 5.5f * u
+        val h = 5.6f * u
+        r.set(right - w, cy - h / 2, right, cy + h / 2)
+        fill.color = Color.parseColor("#0D0E10")
+        c.drawRoundRect(r, h / 2, h / 2, fill)
+        stroke.shader = null
+        stroke.strokeWidth = 0.28f * u
+        stroke.color = withAlpha(col, 170)
+        c.drawRoundRect(r, h / 2, h / 2, stroke)
+        text.color = col
+        c.drawText(label, right - w + 2.8f * u, cy + text.textSize * 0.36f, text)
+        text.letterSpacing = 0f
+        return w
     }
 
     // ───────────────────────── DRIVE ─────────────────────────
@@ -673,6 +740,345 @@ class DashRenderer {
         c.drawText(fit(line, b.width() - 6f * u), b.left + 3f * u, b.centerY() + text.textSize * 0.36f, text)
     }
 
+    // ───────────────────────── COMPANION ─────────────────────────
+
+    private val GOLD = Color.parseColor("#F2C14E")
+    private val dateShort = SimpleDateFormat("EEE, MMM d", Locale.US)
+
+    private fun drawCompanion(c: Canvas, a: RectF, s: VehicleState) {
+        val now = System.currentTimeMillis()
+        val pad = 4.5f * u
+        val header = RectF(a.left + pad, a.top + 0.5f * u, a.right - pad, a.top + 11f * u)
+        val strip = RectF(a.left + pad, a.bottom - 19f * u, a.right - pad, a.bottom - 1f * u)
+        val mid = RectF(a.left, header.bottom, a.right, strip.top - 1f * u)
+
+        drawCompanionHeader(c, header, s)
+
+        // orb, left of center; the speed arc wraps its lower half
+        val cx = a.left + a.width() * 0.27f
+        val cy = mid.centerY()
+        val orbR = min(mid.height() * 0.30f, a.width() * 0.155f)
+        val state = CompanionState.orbState
+        val dim = if (CompanionState.quietDrive && state == OrbState.IDLE) 0.6f else 1f
+        orb.drawRings(c, cx, cy, orbR, Pal.SILVER, 0.3f * u)
+        orb.draw(c, cx, cy, orbR, state, now, dim)
+
+        // Soul Red speed arc under the orb — sweep vs the limit when known, else 0–100
+        val speed = shownSpeed
+        val limit = s.speedLimitMph
+        val over = limit != null && speed > limit + 2
+        val frac = if (limit != null && limit > 0) (speed / limit).coerceIn(0f, 1f)
+            else (speed / 100f).coerceIn(0f, 1f)
+        val arcR = orbR * 1.24f
+        r.set(cx - arcR, cy - arcR, cx + arcR, cy + arcR)
+        stroke.shader = null
+        stroke.strokeWidth = 2.4f * u
+        stroke.color = Pal.TRACK
+        c.drawArc(r, 155f, -110f, false, stroke)
+        if (frac > 0.01f) {
+            stroke.color = if (over) Pal.ALARM else Pal.RED
+            c.drawArc(r, 155f, -110f * frac, false, stroke)
+        }
+
+        // satellites on the orbit ring: NAV · HOME · MUSIC · PHONE
+        val nav = s.nav?.takeIf { now - it.updatedAt < 5 * 60_000 }
+        val media = s.media
+        val sats = listOf(
+            Triple("NAV", if (nav != null) nav.distance.ifEmpty { "ROUTE" } else "NO ROUTE", nav != null),
+            Triple("HOME", "—", false),
+            Triple("MUSIC", when { media == null -> "—"; media.playing -> "PLAYING"; else -> "PAUSED" }, media?.playing == true),
+            Triple("PHONE", "—", false),
+        )
+        text.typeface = medium
+        text.textSize = 2.6f * u
+        text.letterSpacing = 0.14f
+        sats.forEachIndexed { i, (name, value, active) ->
+            val (sx, sy) = orb.satelliteXY(i, cx, cy, orbR, now)
+            fill.color = if (active) GOLD else Pal.SILVER
+            c.drawCircle(sx, sy, 0.85f * u, fill)
+            val label = "$name · $value"
+            text.color = if (active) Pal.TEXT2 else Pal.SILVER
+            if (sx < cx) {
+                text.textAlign = Paint.Align.RIGHT
+                c.drawText(fit(label, sx - a.left - 2f * u), sx - 2.2f * u, sy + text.textSize * 0.36f, text)
+            } else {
+                text.textAlign = Paint.Align.LEFT
+                c.drawText(fit(label, a.right - sx - 2f * u), sx + 2.2f * u, sy + text.textSize * 0.36f, text)
+            }
+        }
+        text.textAlign = Paint.Align.LEFT
+        text.letterSpacing = 0f
+
+        // speed digits below-left of the orb + limit badge
+        val shown = if (s.bestSpeed == null) "––" else speed.roundToInt().toString()
+        text.typeface = condensed
+        text.textSize = 11.5f * u
+        text.color = if (limit != null && speed > limit + 9) Pal.ALARM else Pal.TEXT
+        val speedX = cx - orbR * 1.30f
+        val speedBase = cy + orbR * 1.68f
+        c.drawText(shown, speedX, speedBase, text)
+        val numW = text.measureText(shown)
+        text.typeface = medium
+        text.textSize = 3.0f * u
+        text.letterSpacing = 0.3f
+        text.color = Pal.TEXT2
+        c.drawText("MPH", speedX + numW + 1.6f * u, speedBase, text)
+        text.letterSpacing = 0f
+        if (limit != null) drawLimitBadge(c, cx + orbR * 1.02f, cy + orbR * 1.30f, 3.6f * u, limit)
+
+        // right column: announcement card over conversation card
+        val rx = cx + orbR * 1.52f + 3f * u
+        val cardW = a.right - pad - rx
+        if (cardW > 34f * u) {
+            val annH = mid.height() * 0.46f
+            val ann = RectF(rx, mid.top + 0.5f * u, a.right - pad, mid.top + 0.5f * u + annH)
+            val conv = RectF(rx, ann.bottom + 2.5f * u, a.right - pad, mid.bottom)
+            drawAnnouncementCard(c, ann, now)
+            drawConversationCard(c, conv)
+            // Listening: everything but the orb and the conversation dims down
+            if (state == OrbState.LISTENING) {
+                fill.color = withAlpha(Color.BLACK, 135)
+                c.drawRect(header, fill)
+                c.drawRect(ann, fill)
+                c.drawRect(strip, fill)
+            }
+        }
+
+        drawCompanionStrip(c, strip, s)
+    }
+
+    private fun drawCompanionHeader(c: Canvas, b: RectF, s: VehicleState) {
+        val now = Date()
+        val cy = b.centerY()
+        text.typeface = bold
+        text.textSize = 6.2f * u
+        text.color = Pal.TEXT
+        val t = clock.format(now)
+        c.drawText(t, b.left, cy + text.textSize * 0.34f, text)
+        val tw = text.measureText(t)
+        val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
+        val daypart = when (hour) { in 5..11 -> "MORNING"; in 12..16 -> "AFTERNOON"; else -> "EVENING" }
+        caps(c, "${dateShort.format(now)} · $daypart", b.left + tw + 2.6f * u, cy + 1.1f * u, 44f * u, Pal.TEXT2, 2.7f)
+
+        // center: the next turn, or the road we're on
+        val nav = s.nav?.takeIf { System.currentTimeMillis() - it.updatedAt < 5 * 60_000 }
+        text.textAlign = Paint.Align.CENTER
+        when {
+            nav != null && nav.instruction.isNotBlank() -> {
+                text.typeface = medium
+                text.textSize = 3.6f * u
+                text.color = Pal.TEXT
+                val line = if (nav.distance.isNotEmpty()) "Next · ${nav.instruction} · ${nav.distance}" else "Next · ${nav.instruction}"
+                c.drawText(fit(line, b.width() * 0.42f), b.centerX(), cy + text.textSize * 0.36f, text)
+            }
+            s.roadName != null -> caps(c, s.roadName!!.uppercase(), b.centerX(), cy + 1.1f * u, b.width() * 0.4f, Pal.TEXT2, 2.9f)
+        }
+        text.textAlign = Paint.Align.LEFT
+
+        drawStatePill(c, b.right, cy)
+    }
+
+    private fun drawAnnouncementCard(c: Canvas, b: RectF, now: Long) {
+        var card = CompanionState.currentCard
+        // non-sticky cards age out back to the resting hint card
+        if (card != null && !card.sticky && now - card.at > 25_000) card = null
+        val border = when (card?.kind) {
+            CardKind.ALERT -> Pal.ALARM
+            else -> GOLD
+        }
+        fill.color = Color.argb(232, 13, 14, 16)
+        c.drawRoundRect(b, 2.2f * u, 2.2f * u, fill)
+        stroke.shader = null
+        stroke.strokeWidth = 0.32f * u
+        stroke.color = withAlpha(border, 200)
+        c.drawRoundRect(b, 2.2f * u, 2.2f * u, stroke)
+
+        val x = b.left + 3.5f * u
+        val w = b.width() - 7f * u
+        val category: String
+        val headline: String
+        val sub: String
+        if (card != null) {
+            category = card.category
+            headline = card.headline
+            sub = card.sub
+        } else if (CompanionState.lastAtlasLine.isNotBlank()) {
+            category = "ATLAS"
+            headline = CompanionState.lastAtlasLine
+            sub = "Say “Atlas”, or press the knob to talk."
+        } else {
+            category = "ATLAS"
+            headline = "Say “Atlas”, or press the knob to talk."
+            sub = "Tires, engine, the road and home — just ask."
+        }
+        caps(c, category, x, b.top + 4.6f * u, w, border, 2.6f)
+        text.typeface = bold
+        text.textSize = 5.2f * u
+        text.color = Pal.TEXT
+        wrap(c, headline, x, b.top + 11.5f * u, w, 2, 6.0f * u)
+        if (sub.isNotBlank()) {
+            text.typeface = regular
+            text.textSize = 3.4f * u
+            text.color = Pal.TEXT2
+            wrap(c, sub, x, b.top + 24.5f * u, w, 2, 4.6f * u)
+        }
+    }
+
+    private fun drawConversationCard(c: Canvas, b: RectF) {
+        fill.color = Color.argb(232, 13, 14, 16)
+        c.drawRoundRect(b, 2.2f * u, 2.2f * u, fill)
+        stroke.shader = null
+        stroke.strokeWidth = 0.24f * u
+        stroke.color = Pal.HAIRLINE
+        c.drawRoundRect(b, 2.2f * u, 2.2f * u, stroke)
+
+        val x = b.left + 3.5f * u
+        val w = b.width() - 7f * u
+        val user = CompanionState.lastUserLine
+        val atlas = CompanionState.lastAtlasLine
+        val listening = CompanionState.orbState == OrbState.LISTENING
+        when {
+            user.isBlank() && atlas.isBlank() -> {
+                text.typeface = regular
+                text.textSize = 3.6f * u
+                text.color = Pal.TEXT2
+                wrap(c, if (listening) "Listening…" else "Your conversation with Atlas appears here.", x, b.top + 6.5f * u, w, 2, 5f * u)
+            }
+            else -> {
+                var top = b.top + 6.2f * u
+                if (user.isNotBlank() || listening) {
+                    text.typeface = medium
+                    text.textSize = 3.8f * u
+                    text.color = Pal.TEXT2
+                    wrap(c, "Jon: ${user.ifBlank { "…" }}", x, top, w, 2, 5.2f * u)
+                    top += 11.5f * u
+                }
+                if (atlas.isNotBlank()) {
+                    text.typeface = medium
+                    text.textSize = 3.8f * u
+                    text.color = Pal.TEXT
+                    wrap(c, "Atlas: $atlas", x, top, w, 2, 5.2f * u)
+                }
+            }
+        }
+    }
+
+    /** Bottom strip of the Companion view: four chunky mini-gauges + the tires pill. */
+    private fun drawCompanionStrip(c: Canvas, b: RectF, s: VehicleState) {
+        val pillW = measureTiresPill(s)
+        val gaugesW = b.width() - pillW - 4f * u
+        val o = s.obd
+        val live = o.connected
+        val minis = listOf(
+            MiniGauge("RPM", if (live && o.rpm != null) "%,d".format(o.rpm) else "—",
+                (o.rpm ?: 0) / 7000f, if (live && (o.rpm ?: 0) > 6200) Pal.ALARM else null),
+            MiniGauge("COOLANT", if (live && o.coolantF != null) "${o.coolantF.roundToInt()}°" else "—",
+                ((o.coolantF ?: 100f) - 100f) / 160f,
+                if (live && o.coolantF != null && o.coolantF >= 230f) Pal.ALARM else if (live && o.coolantF != null && o.coolantF >= 215f) Pal.AMBER else null),
+            MiniGauge("FUEL", if (live && o.fuelPct != null) "${o.fuelPct}%" else "—",
+                (o.fuelPct ?: 0) / 100f,
+                if (live && o.fuelPct != null && o.fuelPct <= 8) Pal.ALARM else if (live && o.fuelPct != null && o.fuelPct <= 15) Pal.AMBER else null),
+            MiniGauge("BATTERY", if (live && o.voltage != null) "%.1f".format(o.voltage) else "—",
+                ((o.voltage ?: 10f) - 10f) / 6f,
+                if (live && o.voltage != null && (o.rpm ?: 0) > 600 && o.voltage < 13f) Pal.AMBER else null),
+        )
+        val cw = gaugesW / minis.size
+        minis.forEachIndexed { i, g ->
+            drawMiniGauge(c, RectF(b.left + cw * i, b.top, b.left + cw * (i + 1), b.bottom), g)
+        }
+        drawTiresPill(c, b.right, b.centerY(), s)
+    }
+
+    private class MiniGauge(val label: String, val value: String, val frac: Float, val warn: Int?)
+
+    private fun drawMiniGauge(c: Canvas, b: RectF, g: MiniGauge) {
+        text.textAlign = Paint.Align.CENTER
+        caps(c, g.label, b.centerX(), b.top + 3.2f * u, b.width() - 2f * u, Pal.TEXT2, 2.5f)
+        val cx = b.centerX()
+        val cy = b.top + b.height() * 0.68f
+        val rad = min(b.width() * 0.33f, b.height() * 0.42f)
+        r.set(cx - rad, cy - rad, cx + rad, cy + rad)
+        stroke.shader = null
+        stroke.strokeWidth = 2.1f * u
+        stroke.color = Pal.TRACK
+        c.drawArc(r, 135f, 270f, false, stroke)
+        val frac = g.frac.coerceIn(0f, 1f)
+        if (frac > 0.01f) {
+            stroke.color = g.warn ?: arcColor(frac * 0.85f)
+            c.drawArc(r, 135f, 270f * frac, false, stroke)
+        }
+        text.typeface = condensed
+        text.textSize = fitTextSize(g.value, rad * 1.7f, 5.6f * u, 3.4f * u)
+        text.color = g.warn ?: Pal.TEXT
+        c.drawText(g.value, cx, cy + text.textSize * 0.34f, text)
+        text.textAlign = Paint.Align.LEFT
+    }
+
+    /** (text, color) for the tires pill, shared by the Companion strip and GAUGES. */
+    private fun tiresPillInfo(s: VehicleState): Pair<String, Int> {
+        val now = System.currentTimeMillis()
+        val paired = Wheel.entries.filter { Prefs.tireId(it) != null }
+        if (paired.isEmpty()) return "TIRES —" to Pal.SILVER
+        val fresh = paired.mapNotNull { w -> s.tires[w]?.takeIf { now - it.seenAt < 10 * 60_000 }?.let { w to it } }
+        if (fresh.isEmpty()) return "TIRES WAITING" to Pal.SILVER
+        val (w, low) = fresh.minBy { it.second.psi }
+        val col = tireColor(low)
+        return if (col != Pal.TEXT) {
+            "TIRE ${w.short} LOW · ${low.psi.roundToInt()} PSI" to col
+        } else {
+            "TIRES OK · ${low.psi.roundToInt()} PSI" to Pal.TEXT
+        }
+    }
+
+    private fun measureTiresPill(s: VehicleState): Float {
+        val (label, _) = tiresPillInfo(s)
+        text.typeface = medium
+        text.textSize = 3.0f * u
+        text.letterSpacing = 0.12f
+        val w = text.measureText(label) + 5.5f * u
+        text.letterSpacing = 0f
+        return w
+    }
+
+    /** Dark pill with the tire summary; right edge at [right]. Returns its width. */
+    private fun drawTiresPill(c: Canvas, right: Float, cy: Float, s: VehicleState): Float {
+        val (label, col) = tiresPillInfo(s)
+        val w = measureTiresPill(s)
+        val h = 6.6f * u
+        r.set(right - w, cy - h / 2, right, cy + h / 2)
+        fill.color = Color.parseColor("#141518")
+        c.drawRoundRect(r, h / 2, h / 2, fill)
+        stroke.shader = null
+        stroke.strokeWidth = 0.24f * u
+        stroke.color = if (col == Pal.TEXT) Pal.HAIRLINE else col
+        c.drawRoundRect(r, h / 2, h / 2, stroke)
+        text.typeface = medium
+        text.textSize = 3.0f * u
+        text.letterSpacing = 0.12f
+        text.color = col
+        text.textAlign = Paint.Align.CENTER
+        c.drawText(label, right - w / 2 + text.letterSpacing * text.textSize / 2, cy + text.textSize * 0.36f, text)
+        text.textAlign = Paint.Align.LEFT
+        text.letterSpacing = 0f
+        return w
+    }
+
+    /** Round road-sign badge: white disc, Soul Red ring, black number. */
+    private fun drawLimitBadge(c: Canvas, cx: Float, cy: Float, rad: Float, limit: Int) {
+        fill.color = Color.WHITE
+        c.drawCircle(cx, cy, rad, fill)
+        stroke.shader = null
+        stroke.strokeWidth = 0.55f * u
+        stroke.color = Pal.RED
+        c.drawCircle(cx, cy, rad - 0.3f * u, stroke)
+        text.textAlign = Paint.Align.CENTER
+        text.typeface = condensed
+        text.textSize = fitTextSize(limit.toString(), rad * 1.5f, rad * 1.15f, rad * 0.6f)
+        text.color = Color.BLACK
+        c.drawText(limit.toString(), cx, cy + text.textSize * 0.36f, text)
+        text.textAlign = Paint.Align.LEFT
+    }
+
     // ───────────────────────── GAUGES ─────────────────────────
 
     private class Gauge(
@@ -700,7 +1106,7 @@ class DashRenderer {
                 o.fuelPct?.let { "≈ %.1f GAL".format(Prefs.tankGal * it / 100f) }, { it.roundToInt().toString() }) { if (it <= 8) Pal.ALARM else if (it <= 15) Pal.AMBER else null },
         )
         val p = 4.5f * u
-        val box = RectF(a.left + p, a.top + 1f * u, a.right - p, a.bottom - p)
+        val box = RectF(a.left + p, a.top + 1f * u, a.right - p, a.bottom - p - 10.5f * u)
         panel(c, box)
         val cols = 3
         val rows = 2
@@ -715,6 +1121,27 @@ class DashRenderer {
             val y = box.top + (i / cols) * ch
             drawGauge(c, RectF(x, y, x + cw, y + ch), g, o.connected, o.status)
         }
+
+        // bottom row: limit badge + speed on the left, tires pill on the right
+        val rowCy = box.bottom + 5.8f * u
+        var sx = a.left + p
+        s.speedLimitMph?.let { lim ->
+            drawLimitBadge(c, sx + 3.2f * u, rowCy, 3.2f * u, lim)
+            sx += 8.6f * u
+        }
+        val spd = if (s.bestSpeed == null) "––" else shownSpeed.roundToInt().toString()
+        text.typeface = condensed
+        text.textSize = 6.8f * u
+        text.color = Pal.TEXT
+        c.drawText(spd, sx, rowCy + text.textSize * 0.34f, text)
+        val spdW = text.measureText(spd)
+        text.typeface = medium
+        text.textSize = 2.8f * u
+        text.letterSpacing = 0.25f
+        text.color = Pal.TEXT2
+        c.drawText("MPH", sx + spdW + 1.4f * u, rowCy + 2.2f * u, text)
+        text.letterSpacing = 0f
+        drawTiresPill(c, a.right - p, rowCy, s)
     }
 
     private fun drawGauge(c: Canvas, b: RectF, g: Gauge, live: Boolean, status: String) {
@@ -892,6 +1319,20 @@ class DashRenderer {
             val align = if (left) Paint.Align.RIGHT else Paint.Align.LEFT
             val tx = if (left) lineEnd - 1.6f * u else lineEnd + 1.6f * u
             val maxW = if (left) tx - box.left - 4f * u else box.right - 4f * u - tx
+            // callout chip behind the reading (page-tires mockup)
+            val chipW = min(maxW + 5f * u, 33f * u)
+            r.set(
+                if (left) tx + 2.5f * u - chipW else tx - 2.5f * u,
+                wy - 12.8f * u,
+                if (left) tx + 2.5f * u else tx - 2.5f * u + chipW,
+                wy + 12.8f * u,
+            )
+            fill.color = Pal.CELL
+            c.drawRoundRect(r, 2f * u, 2f * u, fill)
+            stroke.shader = null
+            stroke.strokeWidth = 0.24f * u
+            stroke.color = if (warning) col else Pal.HAIRLINE
+            c.drawRoundRect(r, 2f * u, 2f * u, stroke)
             text.textAlign = align
             caps(c, w.label.uppercase(), tx, wy - 8.6f * u, maxW, Pal.TEXT2)
             val psi = when {
@@ -928,9 +1369,18 @@ class DashRenderer {
             text.textAlign = Paint.Align.LEFT
         }
 
-        text.textAlign = Paint.Align.CENTER
-        caps(c, "${Prefs.carName.uppercase()}  ·  TARGET ${Prefs.targetPsi} PSI  ·  WARN BELOW ${Prefs.tireLowPsi}",
-            cx, box.bottom - 3f * u, box.width() - 8f * u, Pal.TEXT2, 2.6f)
+        // bottom strip: gold dot + Atlas' line on the tires (his last word if he has
+        // spoken, else a summary generated from the readings)
+        val lineY = box.bottom - 3.2f * u
+        fill.color = GOLD
+        c.drawCircle(box.left + 4.5f * u, lineY - 1.1f * u, 0.95f * u, fill)
+        val atlasLine = CompanionState.lastAtlasLine.ifBlank { com.jondude1.cleardash.companion.Companion.tireLine(s) }
+        text.typeface = regular
+        text.textSize = 3.3f * u
+        text.color = Pal.TEXT2
+        c.drawText(fit("Atlas: “$atlasLine”", box.width() - 32f * u), box.left + 7.5f * u, lineY, text)
+        text.textAlign = Paint.Align.RIGHT
+        caps(c, "TARGET ${Prefs.targetPsi} PSI", box.right - 4f * u, lineY, 24f * u, Pal.SILVER, 2.6f)
         text.textAlign = Paint.Align.LEFT
     }
 

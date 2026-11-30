@@ -83,7 +83,11 @@ data class VehicleState(
     val gpsOk: Boolean = false,
     val lat: Double? = null,
     val lon: Double? = null,
+    /** GPS course over ground, degrees (0 = north). Null when the fix carries no bearing. */
+    val headingDeg: Float? = null,
     val speedLimitMph: Int? = null,
+    /** Name/ref of the road the OSM lookup matched, when it has one (e.g. "I-79", "Main St"). */
+    val roadName: String? = null,
     val nav: NavInfo? = null,
     val obd: ObdData = ObdData(),
     val tires: Map<Wheel, TireReading> = emptyMap(),

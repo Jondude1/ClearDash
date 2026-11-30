@@ -52,6 +52,7 @@ class LocationSource(context: Context) : LocationListener {
                 gpsOk = true,
                 lat = loc.latitude,
                 lon = loc.longitude,
+                headingDeg = if (loc.hasBearing()) loc.bearing else it.headingDeg,
                 speedMph = mph?.let { s -> if (s < 1.2f) 0f else s },
             )
         }

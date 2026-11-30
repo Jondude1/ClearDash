@@ -49,7 +49,7 @@ fun LiveTab() {
             carPhoto = try { BitmapFactory.decodeResource(ctx.resources, R.drawable.cx5_blue) } catch (_: Exception) { null }
         }
     }
-    var mode by remember { mutableStateOf(DashMode.DASH) }
+    var mode by remember { mutableStateOf(DashMode.COMPANION) }
     var tick by remember { mutableLongStateOf(0L) }
     LaunchedEffect(Unit) {
         while (true) withFrameMillis { tick = it }
@@ -80,7 +80,7 @@ fun LiveTab() {
                 .padding(16.dp, 12.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-            Segmented(listOf("Dash", "Gauges", "Tires"), mode.ordinal) { mode = DashMode.entries[it] }
+            Segmented(listOf("Companion", "Dash", "Gauges", "Tires"), mode.ordinal) { mode = DashMode.entries[it] }
             Text("Exactly what your CX-5 shows", color = C.muted, fontSize = 12.sp, modifier = Modifier.padding(top = 8.dp))
         }
 
