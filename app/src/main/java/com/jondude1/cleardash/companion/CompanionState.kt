@@ -43,6 +43,12 @@ object CompanionState {
     @Volatile var wakesThisDrive: Int = 0
     /** Wakes followed by no recognized speech — the false-wake evidence counter. */
     @Volatile var emptyWakesThisDrive: Int = 0
+    /** v3.2.2 (F3): first listens that heard nothing and were retried with a fresh capture. */
+    @Volatile var emptyWakeRetriesThisDrive: Int = 0
+    /** v3.2.2 (F3): outcome of the last empty first listen — "retried, still empty" / "retried, heard". */
+    @Volatile var lastEmptyWakeNote: String = ""
+    /** v3.2.2 (F4): last Kokoro probe/fetch result, shown next to "Local TTS" in diagnostics. */
+    @Volatile var kokoroStatus: String = ""
     @Volatile var lastHermesLatencyMs: Long = -1L
     @Volatile var lastHermesError: String = ""
     /** "Online" (platform SpeechRecognizer) or "Local ASR" (on-device sherpa). */

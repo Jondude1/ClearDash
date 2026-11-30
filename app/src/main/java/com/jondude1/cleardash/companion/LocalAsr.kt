@@ -167,7 +167,16 @@ object LocalAsr {
             onError(SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS)
             return
         }
-        if (capturing) stop()
+        if (capturing) {
+            // Serialize captures (F3): let the previous session release its
+            // AudioRecord before the new one opens — two live records on the
+            // same mic is how a fresh listen comes up silent.
+            stop()
+            val old = thread
+            if (old != null && old !== Thread.currentThread()) {
+                try { old.join(600) } catch (_: InterruptedException) {}
+            }
+        }
         stopRequested = false
         capturing = true
         thread = Thread({ capture(onPartial, onFinal, onError) }, "cleardash-asr").also {
@@ -194,6 +203,10 @@ object LocalAsr {
             return
         }
         val rec = recognizer ?: run { capturing = false; onError(SpeechRecognizer.ERROR_CLIENT); return }
+        // F3: wait for the wake spotter to fully let go of the mic (~150 ms
+        // settle) before opening our record — see MicArbiter. Capture config is
+        // explicit: VOICE_RECOGNITION source at 16 kHz mono PCM16.
+        MicArbiter.awaitSpotterSettled()
         val audio = try {
             val min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
             AudioRecord(

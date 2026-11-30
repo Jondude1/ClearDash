@@ -335,15 +335,17 @@ class ObdSource(private val context: Context) {
                     val p = (pending ?: o.dtcs.filter { it.pending })
                         .filter { pd -> s.none { it.code == pd.code } }
                     val merged = s + p
-                    // New codes: freeze-frame capture + a greeting-slot note for
-                    // pending ones (F-3: calm, not a mid-drive alarm).
+                    // New codes: freeze-frame capture for all; a greeting-slot
+                    // note ONLY for urgent pending ones (F-3 calm note, gated by
+                    // F5: a new non-urgent code never triggers it). The note is
+                    // plain English — no raw code string (F6).
                     val newOnes = merged.filter { it.code !in prevCodeSet }
                     if (prevCodeSet.isNotEmpty() || tick == 0) {
                         for (d in newOnes) {
                             captureFreezeFrame(link, d)
-                            if (d.pending) {
+                            if (d.pending && Dtcs.isUrgent(d.code)) {
                                 FullSight.addPendingNote(
-                                    "New pending code ${d.code} — ${d.description.lowercase()}."
+                                    "New pending fault — ${d.description.lowercase()}."
                                 )
                             }
                         }

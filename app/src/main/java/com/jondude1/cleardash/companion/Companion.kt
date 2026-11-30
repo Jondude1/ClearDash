@@ -9,6 +9,7 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.jondude1.cleardash.data.CarAlert
 import com.jondude1.cleardash.data.DataHub
+import com.jondude1.cleardash.data.Dtcs
 import com.jondude1.cleardash.data.FullSight
 import com.jondude1.cleardash.data.Geo
 import com.jondude1.cleardash.data.MedChart
@@ -169,6 +170,11 @@ object Companion {
         // v3.1 per-drive diagnostics + trip tracker reset
         CompanionState.wakesThisDrive = 0
         CompanionState.emptyWakesThisDrive = 0
+        CompanionState.emptyWakeRetriesThisDrive = 0
+        CompanionState.lastEmptyWakeNote = ""
+        // F4: probe Kokoro for real at drive start and keep re-probing while
+        // latched to local — one bad tailnet minute must not mute it all drive.
+        Voice.beginKokoroProbing()
         CompanionState.lastWakeAt = Prefs.lastWakeAt
         CompanionState.lastWakeKeyword = ""
         CompanionState.homeStatus = "—"
@@ -178,6 +184,7 @@ object Companion {
         TripTracker.onTripEnd = { headline, sub, summary, highlights -> onTripDebrief(headline, sub, summary, highlights) }
         // v3.2 per-drive resets
         HermesClient.resetDriveBrain()
+        CodeExplanations.resetDrive()
         FaceEngine.resetDrive()
         CompanionState.roadTripMode = false
         CompanionState.driveStartedAt = System.currentTimeMillis()
@@ -375,14 +382,56 @@ object Companion {
         listen(followUp = false)
     }
 
-    private fun listen(followUp: Boolean) {
+    private fun listen(followUp: Boolean) = listenAttempt(followUp, attempt = 0)
+
+    private fun listenAttempt(followUp: Boolean, attempt: Int) {
+        var heardAnything = false
         Voice.startListening(
             onPartial = { partial ->
+                heardAnything = true
                 CompanionState.lastUserLine = partial
                 CompanionState.bump()
             },
-            onFinal = { text -> handleUtterance(text) },
+            onFinal = { text ->
+                if (attempt > 0 && conversationFromWake) {
+                    CompanionState.lastEmptyWakeNote = "retried, heard"
+                    CompanionState.bump()
+                }
+                handleUtterance(text)
+            },
             onError = {
+                // F3: an INITIAL listen that heard nothing at all gets ONE
+                // automatic retry with a fresh capture before it counts as a
+                // miss — the first capture can lose the mic handoff from the
+                // wake spotter and come up silent even though Jon spoke.
+                if (!followUp && attempt == 0 && !heardAnything && !heardUtterance && conversationActive) {
+                    CompanionState.emptyWakeRetriesThisDrive++
+                    CompanionState.bump()
+                    Log.i(TAG, "First listen heard nothing — one fresh-capture retry")
+                    // Small delay so the failed capture fully releases the mic.
+                    mainHandler.postDelayed({
+                        if (conversationActive) listenAttempt(followUp, attempt = 1)
+                    }, 250)
+                    return@startListening
+                }
+                // Still empty after the retry: count it (wakes only) and SAY so.
+                // "Didn't catch that" is EXCHANGE — Jon just addressed Atlas, so
+                // Quiet must not suppress it and the media gate doesn't apply:
+                // a miss is never silent.
+                if (!followUp && !heardAnything && !heardUtterance) {
+                    if (conversationFromWake) {
+                        conversationFromWake = false
+                        CompanionState.emptyWakesThisDrive++
+                    }
+                    CompanionState.lastEmptyWakeNote =
+                        if (attempt > 0) "retried, still empty" else "heard nothing"
+                    CompanionState.bump()
+                    Log.i(TAG, "Empty listen (attempt $attempt) — ${CompanionState.emptyWakesThisDrive} empty wakes this drive")
+                    conversationActive = false
+                    speak(SpeechKind.EXCHANGE, "Didn't catch that.", followUp = false)
+                    endConversation()
+                    return@startListening
+                }
                 // A wake that produced no speech at all is false-wake evidence.
                 if (conversationFromWake && !heardUtterance) {
                     conversationFromWake = false
@@ -578,12 +627,16 @@ object Companion {
                 CompanionState.roadTripMode = false
                 localReply("Road-trip mode off.", CompCard("ROAD TRIP", "Road-trip mode off", "", CardKind.INFO))
             }
-            t.contains("code") || t.contains("check engine") || t.contains("fault") -> {
+            t.contains("code") || t.contains("check engine") || t.contains("fault") ||
+                t.contains("what's wrong") || t.contains("whats wrong") ||
+                t.contains("what is wrong") || t.contains("anything wrong") -> {
+                // F6: on demand, codes are answered anytime — from the stored
+                // plain-English explanations, never as raw code strings.
                 val dtc = dtcSpoken(s)
                 val spoken = if (t.contains("tire") || t.contains("tyre")) "${tiresSpoken(s)} $dtc" else dtc
                 localReply(
                     spoken,
-                    CompCard("FAULT CODES", dtcHeadline(s), dtc, CardKind.INFO),
+                    CompCard("FAULTS", dtcHeadline(s), dtc, CardKind.INFO),
                 )
             }
             t.contains("tire") || t.contains("tyre") -> {
@@ -995,9 +1048,9 @@ object Companion {
         s.obd.fuelPct?.let { parts += "Fuel's at $it%." }
         tireGreetingLine(s)?.let { parts += it }
         s.obd.coolantF?.let { if (it < 100f) parts += "Coolant's still warming up." }
-        s.obd.dtcs.firstOrNull()?.let { d ->
-            parts += "One thing: ${d.description.replaceFirstChar { ch -> ch.lowercase() }}."
-        }
+        // NO raw fault-code line here (F5/F6): codes present at drive start
+        // are communicated only as their one-time plain-English explanation,
+        // delivered in the extras below — or not at all, if already told.
         val nav = s.nav?.takeIf { now - it.updatedAt < 5 * 60_000 }
         if (nav != null && nav.instruction.isNotBlank()) parts += "Next: ${nav.instruction}."
 
@@ -1012,6 +1065,11 @@ object Companion {
             parts.addAll(minimal)
         } else {
             val extras = mutableListOf<String>()
+            // F6 first: one-time plain-English explanations for codes present
+            // at drive start (urgent first, max 2 — they head the extras, so
+            // the take(2) below always includes them; mark those told).
+            val toTell = CodeExplanations.untold(s.obd.dtcs).take(2)
+            toTell.forEach { extras += CodeExplanations.lineFor(it) }
             val knownCodes = s.obd.dtcs.map { it.code }.toSet()
             FullSight.drainPendingNotes()
                 .firstOrNull { note -> knownCodes.none { note.contains(it) } }
@@ -1020,6 +1078,7 @@ object Companion {
             if (extras.size < 2) BatteryHealth.evaluate()?.let { extras += it }
             if (extras.size < 2) MedChart.evaluate()?.let { extras += it }
             parts.addAll(extras.take(2))
+            toTell.forEach { CodeExplanations.markTold(it.code) }
         }
 
         val text = parts.joinToString(" ")
@@ -1210,13 +1269,27 @@ object Companion {
         val roadTrip = CompanionState.roadTripMode
         CompanionState.roadTripMode = false // arrival / service stop ends road-trip mode
         TripTracker.lastTripMpg?.let { MedChart.recordTripMpg(it) } // F-4 fuel-economy sample
+        // F6: codes seen this trip that were never explained get their ONE
+        // plain-English explanation here, parked at the end of the drive —
+        // spoken and on the card, no raw code strings, never repeated. Codes
+        // a whole trip didn't see have fully cleared: forget them, so a
+        // return on a later drive earns one fresh explanation.
+        val seenDtcs = TripTracker.codesSeenThisTrip()
+        val toTell = CodeExplanations.untold(seenDtcs).take(2)
+        val codeLines = toTell.map { CodeExplanations.lineFor(it) }
+        toTell.forEach { CodeExplanations.markTold(it.code) }
+        CodeExplanations.forgetUnseen(seenDtcs.map { it.code }.toSet())
         val spokenBase = "That's the trip: $headline." + if (sub.isNotEmpty()) " $sub." else ""
-        val spoken = if (roadTrip && highlights.isNotEmpty()) {
+        var spoken = if (roadTrip && highlights.isNotEmpty()) {
             spokenBase + " " + highlights.joinToString(". ") + "."
         } else spokenBase
+        if (codeLines.isNotEmpty()) spoken += " " + codeLines.joinToString(" ")
         Prefs.lastTripSummary = spoken
         Prefs.lastTripAt = System.currentTimeMillis()
-        val cardSub = if (roadTrip && highlights.isNotEmpty()) highlights.joinToString(" · ") else sub
+        var cardSub = if (roadTrip && highlights.isNotEmpty()) highlights.joinToString(" · ") else sub
+        if (codeLines.isNotEmpty()) {
+            cardSub = listOf(cardSub, codeLines.joinToString(" ")).filter { it.isNotBlank() }.joinToString(" · ")
+        }
         CompanionState.setCard(CompCard("TRIP", headline, cardSub, CardKind.INFO))
         // PROACTIVE: Quiet reduces this to the card alone; the media gate holds
         // or drops the line — the card already conveyed it either way.
@@ -1232,6 +1305,10 @@ object Companion {
         val s = DataHub.state.value
         val now = System.currentTimeMillis()
         val speed = s.bestSpeed ?: 0f
+
+        // F6: keep plain-English explanations generating for whatever codes
+        // are currently read (silent — delivery is greeting/debrief only).
+        if (s.obd.connected) CodeExplanations.observe(scope, s.obd.dtcs)
 
         // Face held states (spec H): safety holds the ALERT face; a pending
         // yes/no holds EXPECTANT (via base pose); late night / long drives tire him.
@@ -1435,10 +1512,18 @@ object Companion {
             sc?.launch(Dispatchers.IO) {
                 try {
                     val chart = MedChart.chartLines().joinToString(" ")
+                    // F5: silent codes are still RECORDED — the digest carries
+                    // the full current code list to Hermes even though the
+                    // companion screen never shows the non-urgent ones.
+                    val codes = DataHub.state.value.obd.dtcs
+                        .joinToString("; ") { "${it.code} — ${it.description}${if (it.pending) " (pending)" else ""}" }
+                    val digestBody = StringBuilder(FullSight.digestText())
+                    if (chart.isNotBlank()) digestBody.append(" Trends: $chart")
+                    if (codes.isNotBlank()) digestBody.append(" Fault codes: $codes.")
                     HermesClient.chatHermes(
                         "You are Atlas's memory ingest. Store this car digest in long-term memory, then reply with exactly SAVED.",
                         emptyList(),
-                        FullSight.digestText() + if (chart.isNotBlank()) " Trends: $chart" else "",
+                        digestBody.toString(),
                         recordDiagnostics = false,
                     )
                 } finally {
@@ -1548,14 +1633,26 @@ object Companion {
         // Face (spec H): warnings pull the eyes down toward the relevant pill;
         // safety alerts hold the ALERT pose via FaceEngine.alertHeld.
         if (!safety) FaceEngine.react(FaceEngine.Reaction.GLANCE_DOWN)
+        // F5/F6: an urgent fault code surfaces immediately, but the headline
+        // is its plain-English line — never the raw code. (Only urgent codes
+        // raise alerts at all now; see AlertEngine / Dtcs.isUrgent.)
+        var title = a.title
+        var message = a.message
+        if (a.key.startsWith("dtc_")) {
+            val code = a.key.removePrefix("dtc_")
+            val d = DataHub.state.value.obd.dtcs.firstOrNull { it.code == code }
+            val line = if (d != null) CodeExplanations.lineFor(d) else a.message
+            title = "Check engine"
+            message = line
+        }
         CompanionState.setCard(
             CompCard(
-                "ALERT", a.title, a.message, CardKind.ALERT,
+                "ALERT", title, message, CardKind.ALERT,
                 sticky = a.severity == Severity.CRITICAL,
             )
         )
         val spoken = when {
-            a.key.startsWith("dtc_") -> "New fault code: ${a.message}"
+            a.key.startsWith("dtc_") -> message
             else -> "${a.title}. ${a.message}"
         }
         speak(if (safety) SpeechKind.SAFETY else SpeechKind.PROACTIVE, spoken)
@@ -1629,29 +1726,43 @@ object Companion {
         o.coolantF?.let { parts += "coolant ${it.roundToInt()} degrees" }
         o.voltage?.let { parts += "battery %.1f volts".format(it) }
         o.rpm?.let { parts += "idling at $it RPM".takeIf { _ -> it in 1..1500 } ?: "engine at $it RPM" }
-        val dtc = if (o.dtcs.isEmpty()) "No fault codes." else "${o.dtcs.size} fault code${if (o.dtcs.size > 1) "s" else ""} stored."
+        // F5: health summaries name only URGENT faults (in plain English);
+        // stored non-urgent codes stay silent here too.
+        val urgent = Dtcs.urgent(o.dtcs)
+        val dtc = when {
+            o.dtcs.isEmpty() -> "No fault codes."
+            urgent.isNotEmpty() -> "Urgent fault: ${CodeExplanations.lineFor(urgent.first())}"
+            else -> "No urgent fault codes."
+        }
         return (if (parts.isEmpty()) "" else parts.joinToString(", ") + ". ") + dtc
     }
 
     fun carHealthHeadline(s: VehicleState): String {
         val o = s.obd
         if (!o.connected) return "Engine link down"
-        return if (o.dtcs.isEmpty()) "All systems normal" else "${o.dtcs.size} fault code${if (o.dtcs.size > 1) "s" else ""}"
+        return when {
+            o.dtcs.isEmpty() -> "All systems normal"
+            Dtcs.urgent(o.dtcs).isNotEmpty() -> "Urgent fault"
+            else -> "No urgent faults"
+        }
     }
 
+    /** F6 on-demand answer: every current code in plain English (stored
+     *  explanations where they exist), never a raw code string. */
     fun dtcSpoken(s: VehicleState): String {
         val dtcs = s.obd.dtcs
         if (!s.obd.connected) return "The engine link isn't up yet, so I can't read fault codes."
         if (dtcs.isEmpty()) return "No fault codes — the check-engine light has nothing to say."
-        val first = dtcs.first()
-        val base = "${first.code}: ${first.description}."
-        return if (dtcs.size > 1) "$base Plus ${dtcs.size - 1} more — they're on the Gauges view in Setup on the phone."
-        else base
+        return CodeExplanations.answerFor(dtcs)
     }
 
     fun dtcHeadline(s: VehicleState): String {
         val dtcs = s.obd.dtcs
-        return if (dtcs.isEmpty()) "No fault codes" else dtcs.joinToString(" · ") { it.code }
+        return when {
+            dtcs.isEmpty() -> "No fault codes"
+            Dtcs.urgent(dtcs).isNotEmpty() -> "Urgent fault"
+            else -> "Faults, in plain English"
+        }
     }
 
     // ───────────────────────── Hermes prompt ─────────────────────────
@@ -1686,8 +1797,13 @@ object Companion {
             o.coolantF?.let { ctx.append(" Coolant ${it.roundToInt()}°F.") }
             o.voltage?.let { ctx.append(" Battery %.1f V.".format(it)) }
             o.rpm?.let { ctx.append(" Engine $it RPM.") }
-            if (o.dtcs.isEmpty()) ctx.append(" No fault codes.")
-            else ctx.append(" Fault codes: " + o.dtcs.joinToString("; ") { "${it.code} — ${it.description}" } + ".")
+            // F5: the brain hears about URGENT faults only — stored non-urgent
+            // codes are silent, and a brain that never sees them can never
+            // speak them. (The full list still goes to Hermes in the digest,
+            // and the on-demand code intent answers locally in plain English.)
+            val urgentDtcs = Dtcs.urgent(o.dtcs)
+            if (urgentDtcs.isEmpty()) ctx.append(" No urgent fault codes.")
+            else ctx.append(" Urgent fault codes: " + urgentDtcs.joinToString("; ") { "${it.code} — ${it.description}" } + ".")
         } else {
             ctx.append(" Engine link not connected.")
         }

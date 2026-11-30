@@ -33,7 +33,13 @@ import java.util.concurrent.Executors
  *
  * MOUTH — two engines:
  *  • Kokoro via Atlas Desk (Prefs.ttsUrl): POST {"input"} → MP3, played with a
- *    MediaPlayer. First failure marks Kokoro down for the rest of the drive.
+ *    MediaPlayer. A failed fetch latches Kokoro down so lines don't stall one
+ *    by one — but since v3.2.2 (F4) the latch is NOT for the whole drive: a
+ *    watchdog probes Kokoro with a real tiny synthesis at companion start and
+ *    re-probes every ~2 minutes while latched, un-latching on success. (The
+ *    old latch-forever logic plus a tight 1.5 s connect timeout meant one bad
+ *    tailnet moment at drive start silently muted the home voice for the
+ *    entire day, with zero requests ever reaching the Nexus logs.)
  *  • the local Android TTS — fallback for any line, and the immediate engine for
  *    SAFETY lines until Kokoro has proven itself this drive (safety never waits
  *    on a network).
@@ -64,6 +70,9 @@ object Voice {
     }
     @Volatile private var kokoroDown = false
     @Volatile private var kokoroProvenUp = false
+    /** Last Kokoro failure reason ("HTTP 500", exception text) for diagnostics. */
+    @Volatile private var lastKokoroError: String = ""
+    private var kokoroWatchdog: java.util.concurrent.ScheduledExecutorService? = null
     private var player: MediaPlayer? = null
     @Volatile private var kokoroUtterance: String? = null
     @Volatile private var fetchToken = 0
@@ -176,10 +185,11 @@ object Voice {
                     return@post
                 }
                 if (f == null) {
-                    // First Kokoro failure of the drive: local voice takes over for
-                    // this line and every line after — no repeated stalls.
+                    // Kokoro failure: latch down so lines don't stall one by one,
+                    // and local voice takes this line. The F4 watchdog keeps
+                    // re-probing and un-latches when Kokoro answers again.
                     kokoroDown = true
-                    Log.w(TAG, "Kokoro unreachable — local TTS for the rest of the drive")
+                    Log.w(TAG, "Kokoro unreachable — local TTS until a probe succeeds")
                     speakLocal(text, utteranceId)
                 } else {
                     playKokoro(f, utteranceId, text)
@@ -188,13 +198,19 @@ object Voice {
         }
     }
 
-    /** Blocking fetch; returns the MP3 file or null on any failure. */
-    private fun fetchKokoro(text: String, utteranceId: String, readTimeoutMs: Int): File? {
+    /** Blocking fetch; returns the MP3 file or null on any failure. Every
+     *  outcome is recorded into CompanionState.kokoroStatus (F4 diagnostics). */
+    private fun fetchKokoro(
+        text: String,
+        utteranceId: String,
+        readTimeoutMs: Int,
+        connectTimeoutMs: Int = 3_000,
+    ): File? {
         val ctx = appCtx ?: return null
         return try {
             val conn = URL(Prefs.ttsUrl).openConnection() as HttpURLConnection
             conn.requestMethod = "POST"
-            conn.connectTimeout = 1_500
+            conn.connectTimeout = connectTimeoutMs
             conn.readTimeout = readTimeoutMs
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "application/json")
@@ -202,16 +218,71 @@ object Voice {
             conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
             if (conn.responseCode !in 200..299) {
                 Log.w(TAG, "Kokoro replied ${conn.responseCode}")
+                noteKokoroResult("HTTP ${conn.responseCode}")
                 return null
             }
             val bytes = conn.inputStream.use { it.readBytes() }
-            if (bytes.size < 100) return null
+            if (bytes.size < 100) {
+                noteKokoroResult("empty audio")
+                return null
+            }
             val dir = File(ctx.cacheDir, "kokoro").apply { mkdirs() }
+            noteKokoroResult("")
             File(dir, "$utteranceId.mp3").apply { writeBytes(bytes) }
         } catch (e: Exception) {
             Log.w(TAG, "Kokoro fetch failed: ${e.message}")
+            noteKokoroResult(e.message ?: e.javaClass.simpleName)
             null
         }
+    }
+
+    private fun noteKokoroResult(error: String) {
+        lastKokoroError = error
+        CompanionState.kokoroStatus = if (error.isEmpty()) "reachable" else error.take(60)
+        CompanionState.bump()
+    }
+
+    /**
+     * F4 watchdog: probe Kokoro with a REAL lightweight synthesis (tiny input)
+     * as soon as the companion starts, then re-probe every ~2 minutes while
+     * latched to local, un-latching on success. Idempotent; safe to call on
+     * every Companion.start.
+     */
+    fun beginKokoroProbing() {
+        synchronized(this) {
+            val existing = kokoroWatchdog
+            if (existing != null && !existing.isShutdown) return
+            val ex = Executors.newSingleThreadScheduledExecutor { r ->
+                Thread(r, "cleardash-kokoro-probe").apply { isDaemon = true }
+            }
+            kokoroWatchdog = ex
+            ex.scheduleWithFixedDelay(
+                {
+                    try {
+                        if (kokoroDown || !kokoroProvenUp) probeKokoro()
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Kokoro probe failed: ${e.message}")
+                    }
+                },
+                0, 120, java.util.concurrent.TimeUnit.SECONDS,
+            )
+        }
+    }
+
+    /** One real probe: synthesize a two-letter line; success proves the whole path. */
+    private fun probeKokoro() {
+        if (Prefs.ttsUrl.isBlank()) {
+            CompanionState.kokoroStatus = "no URL set"
+            CompanionState.bump()
+            return
+        }
+        val f = fetchKokoro("Hi.", "probe", readTimeoutMs = 10_000) ?: return
+        f.delete()
+        val wasDown = kokoroDown
+        kokoroDown = false
+        // A synthesized probe IS Kokoro proving itself: SAFETY lines may use it now.
+        kokoroProvenUp = true
+        if (wasDown) Log.i(TAG, "Kokoro probe OK — home voice restored")
     }
 
     private fun playKokoro(file: File, utteranceId: String, text: String) {
@@ -394,6 +465,10 @@ object Voice {
 
     fun destroy() {
         LocalAsr.stop()
+        synchronized(this) {
+            kokoroWatchdog?.shutdownNow()
+            kokoroWatchdog = null
+        }
         main.post {
             try { recognizer?.destroy() } catch (_: Exception) {}
             recognizer = null

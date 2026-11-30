@@ -204,6 +204,7 @@ object WakeSpotter {
         var heard: String? = null
         try {
             rec.startRecording()
+            MicArbiter.spotterAcquired()
             while (running && heard == null) {
                 val o = CompanionState.orbState
                 if (barge) {
@@ -232,6 +233,7 @@ object WakeSpotter {
         } finally {
             try { rec.stop() } catch (_: Exception) {}
             rec.release()
+            MicArbiter.spotterReleased()
             stream.release()
         }
 
@@ -260,6 +262,43 @@ object WakeSpotter {
         try {
             Thread.sleep(ms)
         } catch (_: InterruptedException) {
+        }
+    }
+}
+
+/**
+ * Mic handoff arbitration between the wake spotter and the ASR (v3.2.2, F3).
+ * Both open an AudioRecord on the same microphone (both VOICE_RECOGNITION,
+ * 16 kHz). An ASR capture opened while the spotter's record is still being
+ * released by the audio HAL can initialize "successfully" yet deliver pure
+ * silence — the classic "woke, heard nothing" empty wake. The spotter stamps
+ * its acquire/release here; LocalAsr waits for a ~150 ms settle after the
+ * spotter lets go before opening its own record.
+ */
+object MicArbiter {
+    @Volatile var spotterHolding: Boolean = false
+        private set
+    @Volatile private var spotterReleasedAt: Long = 0L
+
+    fun spotterAcquired() {
+        spotterHolding = true
+    }
+
+    fun spotterReleased() {
+        spotterHolding = false
+        spotterReleasedAt = System.currentTimeMillis()
+    }
+
+    /** Blocks until the spotter has been off the mic for ~150 ms (waits at most ~2 s). */
+    fun awaitSpotterSettled() {
+        val deadline = System.currentTimeMillis() + 2_000
+        while (System.currentTimeMillis() < deadline) {
+            if (!spotterHolding && System.currentTimeMillis() - spotterReleasedAt >= 150) return
+            try {
+                Thread.sleep(25)
+            } catch (_: InterruptedException) {
+                return
+            }
         }
     }
 }

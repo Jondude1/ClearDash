@@ -63,6 +63,7 @@ import com.jondude1.cleardash.data.DataService
 import com.jondude1.cleardash.BuildConfig
 import com.jondude1.cleardash.companion.BatteryHealth
 import com.jondude1.cleardash.companion.Captures
+import com.jondude1.cleardash.companion.CodeExplanations
 import com.jondude1.cleardash.companion.Companion
 import com.jondude1.cleardash.companion.CompanionState
 import com.jondude1.cleardash.companion.Maintenance
@@ -231,10 +232,13 @@ private fun CompanionCard() {
             val lastWakeKw = CompanionState.lastWakeKeyword
             val wakes = CompanionState.wakesThisDrive
             val emptyWakes = CompanionState.emptyWakesThisDrive
+            val emptyWakeRetries = CompanionState.emptyWakeRetriesThisDrive
+            val emptyWakeNote = CompanionState.lastEmptyWakeNote
             val latency = CompanionState.lastHermesLatencyMs
             val hermesErr = CompanionState.lastHermesError
             val recognizer = CompanionState.recognizerMode
             val voice = CompanionState.voiceEngine
+            val kokoroStatus = CompanionState.kokoroStatus
             val brain = CompanionState.brainLabel
             val capturesPending = Captures.pending().size
             val capturesDelivered = Prefs.capturesDelivered
@@ -265,7 +269,7 @@ private fun CompanionCard() {
         OutlinedTextField(
             value = url,
             onValueChange = { url = it },
-            label = { Text("Hermes URL") },
+            label = { Text("Hermes URL (via car-brain passthrough)") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
         )
@@ -307,7 +311,12 @@ private fun CompanionCard() {
             diag.lastWake != 0L,
         )
         StatusLine("Wakes this drive", "${diag.wakes}", null)
-        StatusLine("Empty wakes", "${diag.emptyWakes} (woke, heard nothing)", if (diag.emptyWakes == 0) true else null)
+        StatusLine(
+            "Empty wakes",
+            "${diag.emptyWakes} (${diag.emptyWakeNote.ifBlank { "woke, heard nothing" }})" +
+                if (diag.emptyWakeRetries > 0) " · ${diag.emptyWakeRetries} retries" else "",
+            if (diag.emptyWakes == 0) true else null,
+        )
         StatusLine("Brain", diag.brain, null)
         StatusLine(
             "Last-turn latency",
@@ -321,7 +330,13 @@ private fun CompanionCard() {
             diag.capturesPending == 0,
         )
         StatusLine("Recognizer", diag.recognizer, null)
-        StatusLine("Voice engine", diag.voice, null)
+        StatusLine(
+            "Voice engine",
+            if (diag.voice == "Local TTS" && diag.kokoroStatus.isNotBlank()) {
+                "Local TTS (Kokoro: ${diag.kokoroStatus})"
+            } else diag.voice,
+            null,
+        )
         StatusLine("Home status", diag.home, null)
         StatusLine(
             "Last trip",
@@ -610,13 +625,19 @@ private fun ObdCard(prefsVersion: Int) {
                 o.voltage?.let { "%.1f V".format(it) },
             ).joinToString(" · "))
         }
-        // Check-engine fault codes (read-only — ClearDash never clears codes)
+        // Check-engine fault codes (read-only — ClearDash never clears codes).
+        // F6: Setup is the workshop view — each row LEADS with the plain-English
+        // explanation; the raw code + SAE text sit smaller beneath, where
+        // technical detail belongs.
         if (state.obd.dtcs.isNotEmpty()) {
             Text("Fault codes", color = C.text, fontSize = 15.sp)
             state.obd.dtcs.forEach { d ->
                 Column {
-                    Text(d.code + if (d.pending) " (pending)" else "", color = if (d.pending) C.amber else C.red, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                    Text(d.description, color = C.text, fontSize = 13.sp)
+                    Text(CodeExplanations.lineFor(d), color = C.text, fontSize = 14.sp)
+                    Text(
+                        d.code + (if (d.pending) " (pending)" else "") + " — " + d.description,
+                        color = C.muted, fontSize = 12.sp,
+                    )
                 }
             }
         } else if (state.obd.connected) {

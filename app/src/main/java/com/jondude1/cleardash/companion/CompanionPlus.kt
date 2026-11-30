@@ -1,11 +1,17 @@
 package com.jondude1.cleardash.companion
 
+import android.util.Log
 import com.jondude1.cleardash.data.DataHub
+import com.jondude1.cleardash.data.Dtc
+import com.jondude1.cleardash.data.Dtcs
 import com.jondude1.cleardash.data.FullSight
 import com.jondude1.cleardash.data.Geo
 import com.jondude1.cleardash.data.Net
 import com.jondude1.cleardash.data.Prefs
 import com.jondude1.cleardash.data.VehicleState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Calendar
@@ -280,5 +286,152 @@ object Solar {
         val rise = calc(true) ?: return null
         val set = calc(false) ?: return null
         return rise to set
+    }
+}
+
+// ───────────────────────── plain-English code explanations (F6) ─────────────────────────
+
+/**
+ * F6 (Jon, 2026-11-30): "Can Atlas read the codes and tell me what they are
+ * in plain English once instead of the P codes?" — each fault code is
+ * explained ONCE, in plain English, at a calm moment (the drive-start
+ * greeting slot, or the parked end-of-drive debrief), never as a raw code
+ * string, never repeated.
+ *
+ * The explanation is written by the brain (default conversation path) from
+ * the code + its SAE description in Dtcs — the SAE text is the ground truth;
+ * the brain explains it, it does not diagnose beyond it. If the brain is
+ * unreachable, the SAE description itself is the fallback line: delivering it
+ * still counts as TOLD (Prefs.codesTold — no nagging), but the code is only
+ * marked explained-by-brain (a stored entry here) once a brain version
+ * exists, and generation is retried on a later drive until one lands.
+ *
+ * A code that stays unseen for a whole completed trip counts as cleared:
+ * [forgetUnseen] removes it from the told set, so if it returns on a later
+ * drive it earns exactly one fresh explanation.
+ */
+object CodeExplanations {
+    private const val TAG = "CodeExplanations"
+
+    private val generating = HashSet<String>()
+    /** Codes whose silent brain-upgrade was already attempted this drive. */
+    private val upgradeAttempted = HashSet<String>()
+
+    fun resetDrive() {
+        synchronized(this) { upgradeAttempted.clear() }
+    }
+
+    private fun storedMap(): Map<String, String> {
+        val out = HashMap<String, String>()
+        try {
+            val o = JSONObject(Prefs.codeExplanationsJson)
+            val keys = o.keys()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                out[k] = o.getString(k)
+            }
+        } catch (_: Exception) {
+        }
+        return out
+    }
+
+    /** The brain-written explanation for a code, or null if none exists yet. */
+    fun stored(code: String): String? = storedMap()[code]
+
+    /** The line to tell Jon: the brain explanation if stored, else the SAE text. */
+    fun lineFor(d: Dtc): String = stored(d.code) ?: d.description
+
+    fun markTold(code: String) {
+        Prefs.codesTold = Prefs.codesTold + code
+    }
+
+    /** Codes present that have never been explained to Jon — urgent first. */
+    fun untold(dtcs: List<Dtc>): List<Dtc> =
+        dtcs.filter { it.code !in Prefs.codesTold }
+            .sortedByDescending { Dtcs.isUrgent(it.code) }
+
+    /** On-demand answer (the "what's wrong with the car" intent): every
+     *  current code, in plain English, from stored explanations / SAE text. */
+    fun answerFor(dtcs: List<Dtc>): String =
+        dtcs.sortedByDescending { Dtcs.isUrgent(it.code) }
+            .joinToString(" ") { lineFor(it) }
+
+    /**
+     * Called on the companion's slow tick with the codes currently read.
+     * Queues brain generation for any code lacking a brain explanation —
+     * fresh codes, plus one silent upgrade attempt per drive for codes that
+     * were told with the SAE fallback. Generation is silent; DELIVERY only
+     * happens at the greeting slot / debrief (Companion) or on demand.
+     */
+    fun observe(scope: CoroutineScope?, dtcs: List<Dtc>) {
+        val sc = scope ?: return
+        for (d in dtcs) {
+            if (stored(d.code) != null) continue
+            val fresh = d.code !in Prefs.codesTold
+            val shouldGenerate = synchronized(this) {
+                when {
+                    d.code in generating -> false
+                    !fresh && d.code in upgradeAttempted -> false
+                    else -> {
+                        generating += d.code
+                        if (!fresh) upgradeAttempted += d.code
+                        true
+                    }
+                }
+            }
+            if (!shouldGenerate) continue
+            sc.launch(Dispatchers.IO) {
+                try {
+                    generate(d)
+                } finally {
+                    synchronized(CodeExplanations) { generating -= d.code }
+                }
+            }
+        }
+    }
+
+    /** Blocking brain call (IO thread): write and store the explanation. */
+    private fun generate(d: Dtc) {
+        val urgent = Dtcs.isUrgent(d.code)
+        val reply = HermesClient.chat(
+            "You explain car fault codes to a driver in plain English. Ground truth is the " +
+                "SAE description you are given — explain ONLY what it says: what the part or " +
+                "system is, what the fault means for the car, and whether it needs attention " +
+                "soon. Do not invent causes, consequences or severity beyond the description. " +
+                "Reply with 1–2 short spoken sentences, no code numbers, no markdown.",
+            emptyList(),
+            "Fault: \"${d.description}\"${if (urgent) " (flagged urgent)" else ""}. Explain it.",
+            recordDiagnostics = false,
+        ) ?: return // brain unreachable — SAE fallback stays the line; retried later
+        val clean = reply.replace('\n', ' ').replace(Regex("\\s+"), " ").trim().trim('"')
+        if (clean.length < 10) return
+        try {
+            val o = try { JSONObject(Prefs.codeExplanationsJson) } catch (_: Exception) { JSONObject() }
+            o.put(d.code, clean.take(340))
+            Prefs.codeExplanationsJson = o.toString()
+            Log.i(TAG, "Explanation stored for ${d.code}")
+        } catch (e: Exception) {
+            Log.w(TAG, "Storing explanation failed: ${e.message}")
+        }
+    }
+
+    /**
+     * End-of-trip housekeeping: codes that were told on some earlier drive but
+     * were NOT seen at all this trip have fully cleared — forget them, so a
+     * return on a later drive is explained once again. Their stored brain
+     * explanations are forgotten too (a returning code re-earns its own).
+     */
+    fun forgetUnseen(seenThisTrip: Set<String>) {
+        val gone = Prefs.codesTold - seenThisTrip
+        if (gone.isEmpty()) return
+        Prefs.codesTold = Prefs.codesTold - gone
+        try {
+            val o = try { JSONObject(Prefs.codeExplanationsJson) } catch (_: Exception) { JSONObject() }
+            var changed = false
+            for (code in gone) if (o.has(code)) { o.remove(code); changed = true }
+            if (changed) Prefs.codeExplanationsJson = o.toString()
+        } catch (_: Exception) {
+        }
+        Log.i(TAG, "Codes cleared and forgotten (will re-explain if they return): $gone")
     }
 }

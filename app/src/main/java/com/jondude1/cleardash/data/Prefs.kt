@@ -91,10 +91,17 @@ object Prefs {
         set(v) { sp.edit().putLong("upd_check", v).apply() }
 
     // Atlas Companion (v3)
-    /** Base URL of the Hermes gateway (OpenAI-compatible). Default: Athena over the tailnet. */
+    /**
+     * Base URL for ALL Hermes traffic. Since v3.2.2 this is the car-brain
+     * passthrough on Athena — Hermes' API server enforces an API key the app
+     * must never hold (the repo is public), so the proxy injects the key
+     * server-side and forwards chat/completions verbatim. Stored under a v2
+     * key: values saved by older builds pointed straight at the gateway and
+     * were rejected 401 forever, so the old key is deliberately abandoned.
+     */
     var hermesUrl: String
-        get() = sp.getString("hermes_url", null)?.takeIf { it.isNotBlank() } ?: "http://100.67.98.121:8642/v1"
-        set(v) = edit { putString("hermes_url", v.trim().trimEnd('/').ifEmpty { "http://100.67.98.121:8642/v1" }) }
+        get() = sp.getString("hermes_url_v2", null)?.takeIf { it.isNotBlank() } ?: "http://100.67.98.121:8643/hermes/v1"
+        set(v) = edit { putString("hermes_url_v2", v.trim().trimEnd('/').ifEmpty { "http://100.67.98.121:8643/hermes/v1" }) }
 
     /** When Atlas last gave the startup greeting (ms). The greeting fires at most once an hour. */
     var lastGreetingAt: Long
@@ -252,4 +259,16 @@ object Prefs {
     var limitCacheJson: String
         get() = sp.getString("limit_cache", "{}") ?: "{}"
         set(v) = edit { putString("limit_cache", v) }
+
+    // ── F6: plain-English code explanations, told once ──
+    /** Codes whose ONE plain-English explanation has been delivered to Jon. */
+    var codesTold: Set<String>
+        get() = sp.getStringSet("codes_told", emptySet())?.toSet() ?: emptySet()
+        set(v) = edit { putStringSet("codes_told", v) }
+    /** Code → brain-written plain-English explanation (JSON object). Presence
+     *  of a code here means it has been explained BY THE BRAIN; delivery of the
+     *  SAE fallback counts as told (codesTold) without landing here. */
+    var codeExplanationsJson: String
+        get() = sp.getString("codes_explain", "{}") ?: "{}"
+        set(v) = edit { putString("codes_explain", v) }
 }

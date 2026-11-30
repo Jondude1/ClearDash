@@ -41,6 +41,37 @@ object Dtcs {
     fun describe(code: String): String =
         DESCRIPTIONS[code] ?: "Fault code — look up $code"
 
+    /**
+     * Urgency gate (F5, Jon 2026-11-30: "can they be silent unless they are
+     * urgent?"). Fault codes are SILENT by default: still read on schedule,
+     * recorded in FullSight/code history, listed in Setup and on the
+     * Everything page, and sent in the Hermes digest — but never rendered on
+     * the companion screen, never spoken unbidden, never in a trip debrief,
+     * never a greeting note. Only the families below surface immediately.
+     *
+     * The list is DELIBERATELY CONSERVATIVE — codes outside it stay silent
+     * even when brand new, per Jon's explicit ask:
+     *  • misfire P0300–P0304 — catalyst damage, drivability
+     *  • oil pressure P0520–P0524 — engine damage in minutes
+     *  • overheat P0217 (engine) / P0218 (transmission)
+     *  • system voltage / charging P0560–P0563
+     *  • crank/cam position P0335/P0336/P0340/P0341 — stall / no-start risk
+     *  • ECU internal P0601–P0606 — the computer itself
+     */
+    fun isUrgent(code: String): Boolean {
+        if (!code.startsWith("P")) return false
+        val n = code.substring(1).toIntOrNull(16) ?: return false
+        return n in 0x0300..0x0304 || // misfire
+            n in 0x0520..0x0524 || // oil pressure
+            n == 0x0217 || n == 0x0218 || // overheat
+            n in 0x0560..0x0563 || // voltage / charging
+            n == 0x0335 || n == 0x0336 || n == 0x0340 || n == 0x0341 || // crank/cam
+            n in 0x0601..0x0606 // ECU internal
+    }
+
+    /** The urgent subset of a code list, order preserved. */
+    fun urgent(dtcs: List<Dtc>): List<Dtc> = dtcs.filter { isUrgent(it.code) }
+
     private val DESCRIPTIONS = mapOf(
         "P0030" to "Oxygen sensor heater circuit fault (bank 1, sensor 1)",
         "P0031" to "Oxygen sensor heater control circuit low (bank 1, sensor 1)",

@@ -47,6 +47,12 @@ object TripTracker {
     /** Companion calls this whenever idle chatter lands a fact. */
     fun noteFact() { factsTold++ }
 
+    /** Fault codes seen during the current/last trip, as Dtc objects (F6:
+     *  Companion delivers their one-time plain-English explanations at the
+     *  debrief and forgets codes a whole trip didn't see). */
+    fun codesSeenThisTrip(): List<com.jondude1.cleardash.data.Dtc> =
+        dtcs.map { (code, desc) -> com.jondude1.cleardash.data.Dtc(code, desc, pending = false) }
+
     /** Fuel economy of the most recently finished trip, when it could be
      *  computed honestly (fuel-% delta over ≥5 miles) — feeds MedChart (F-4). */
     @Volatile var lastTripMpg: Float? = null
@@ -156,11 +162,10 @@ object TripTracker {
             if (gallons > 0.2) (miles / gallons).toFloat() else null
         } else null
         if (maxSpeed >= 1f) parts += "top speed ${maxSpeed.roundToInt()}"
-        if (dtcs.isNotEmpty()) {
-            val (code, desc) = dtcs.entries.first()
-            parts += if (dtcs.size > 1) "$code — $desc (+${dtcs.size - 1} more)"
-            else "$code — $desc"
-        }
+        // NO fault-code clause here (F5/F6): the debrief text keeps its trip
+        // stats only — Companion appends the one-time plain-English code
+        // explanations (urgent and otherwise) itself, and raw code strings
+        // never appear in a debrief.
         val sub = parts.joinToString(" · ")
         val summary = if (sub.isEmpty()) headline else "$headline — $sub"
 
