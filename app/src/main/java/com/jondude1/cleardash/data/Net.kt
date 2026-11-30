@@ -19,7 +19,7 @@ object Net {
             c.requestMethod = method
             c.connectTimeout = timeoutMs
             c.readTimeout = timeoutMs
-            c.setRequestProperty("User-Agent", "ClearDash/3.0 (Android)")
+            c.setRequestProperty("User-Agent", "ClearDash/3.1 (Android)")
             headers.forEach { (k, v) -> c.setRequestProperty(k, v) }
             if (body != null) {
                 c.doOutput = true

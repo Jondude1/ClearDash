@@ -5,10 +5,13 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.ToneGenerator
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.jondude1.cleardash.data.Prefs
 import com.k2fsa.sherpa.onnx.FeatureConfig
 import com.k2fsa.sherpa.onnx.KeywordSpotter
 import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
@@ -23,29 +26,43 @@ import kotlinx.coroutines.flow.MutableStateFlow
  * A sherpa-onnx keyword spotter (zipformer, 3.3M params, English gigaspeech model —
  * the same artifact + assets the Atlas app ships, copied verbatim) listens to the
  * PHONE mic at 16 kHz mono on its own thread while DataService runs. Nothing leaves
- * the phone; nothing is even recorded beyond the rolling feature window. On "Atlas"
- * or "Hey Atlas" it hands off to Companion.startConversation() — the user-initiated
- * path, so the media gate doesn't apply and Quiet (if on) resumes after the exchange.
+ * the phone; nothing is even recorded beyond the rolling feature window.
  *
- * It coexists with SpeechRecognizer by simply not capturing while a conversation is
- * live (orb LISTENING/THINKING/SPEAKING): one mic consumer at a time.
+ * v3.1:
+ *  • Sensitivity is Jon's choice (Setup): Low/Medium/High map to KWS thresholds
+ *    0.30/0.18/0.08 (higher threshold = LESS sensitive) via per-sensitivity keyword
+ *    files, and changing it restarts the spotter. v3 shipped a fixed 0.1.
+ *  • A wake plays a short, quiet confirmation earcon (~150 ms, ToneGenerator at
+ *    volume 30 on the music stream) so Jon knows he was heard. The earcon — like
+ *    all companion audio — NEVER changes any volume level (Jon's rule).
+ *  • Every wake is counted into CompanionState (last wake, wakes this drive) as
+ *    false-wake evidence for the Setup diagnostics.
+ *  • While Atlas is SPEAKING, a second spotter instance (HEY_ATLAS only, raised
+ *    threshold 0.35) keeps watch on the same mic for voice barge-in. Echo risk is
+ *    real — the car's speakers are playing Atlas' own voice into the cabin — so
+ *    the barge spotter demands the full "Hey Atlas" at a much stricter threshold,
+ *    and Atlas never says "Hey Atlas" in a reply.
  */
 object WakeSpotter {
     private const val TAG = "WakeSpotter"
+    private const val BARGE_THRESHOLD = 0.35f
 
     /** "listening", "paused: conversation", "off — mic permission needed", … */
     val state = MutableStateFlow("off")
 
     @Volatile private var running = false
     private var thread: Thread? = null
-    private var spotter: KeywordSpotter? = null
+    private var appCtx: Context? = null
+    private var mainSpotter: KeywordSpotter? = null
+    private var heySpotter: KeywordSpotter? = null
 
     fun start(ctx: Context) {
         if (running) return
         running = true
+        appCtx = ctx.applicationContext
         val app = ctx.applicationContext
         thread = Thread({ loop(app) }, "cleardash-wake").also { it.isDaemon = true; it.start() }
-        Log.i(TAG, "Wake spotter thread started")
+        Log.i(TAG, "Wake spotter thread started (threshold ${Prefs.wakeThreshold})")
     }
 
     fun stop() {
@@ -56,10 +73,21 @@ object WakeSpotter {
         Log.i(TAG, "Wake spotter stopped")
     }
 
+    /** Rebuilds the spotters with the current sensitivity (Setup calls this on change). */
+    fun restart(ctx: Context) {
+        val wasRunning = running
+        stop()
+        synchronized(this) {
+            mainSpotter = null
+            heySpotter = null
+        }
+        if (wasRunning) start(ctx)
+    }
+
     private fun micAllowed(ctx: Context): Boolean =
         ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
 
-    private fun spotter(ctx: Context): KeywordSpotter? = spotter ?: try {
+    private fun buildSpotter(ctx: Context, keywordsFile: String, threshold: Float): KeywordSpotter? = try {
         KeywordSpotter(
             ctx.assets,
             KeywordSpotterConfig(
@@ -74,19 +102,48 @@ object WakeSpotter {
                     numThreads = 1,
                     modelType = "zipformer2",
                 ),
-                keywordsFile = "kws/keywords.txt",
+                keywordsFile = keywordsFile,
                 keywordsScore = 1.0f,
-                keywordsThreshold = 0.1f,
+                keywordsThreshold = threshold,
                 numTrailingBlanks = 1,
             ),
-        ).also { spotter = it }
+        )
     } catch (e: Throwable) {
         state.value = "unavailable: ${e.message ?: "the wake model didn't load"}"
-        Log.e(TAG, "KeywordSpotter init failed", e)
+        Log.e(TAG, "KeywordSpotter init failed ($keywordsFile)", e)
         null
     }
 
-    @SuppressLint("MissingPermission")
+    @Synchronized
+    private fun mainSpotter(ctx: Context): KeywordSpotter? =
+        mainSpotter ?: buildSpotter(ctx, Prefs.wakeKeywordsFile, Prefs.wakeThreshold)?.also { mainSpotter = it }
+
+    @Synchronized
+    private fun heySpotter(ctx: Context): KeywordSpotter? =
+        heySpotter ?: buildSpotter(ctx, "kws/kw_hey.txt", BARGE_THRESHOLD)?.also { heySpotter = it }
+
+    /**
+     * The wake confirmation: two short rising tones, ~150 ms total, at a modest
+     * fixed relative level (ToneGenerator volume 30 of 100) on the music stream.
+     * It is a signal, not an announcement — and per Jon's rule it never touches
+     * the stream's actual volume setting.
+     */
+    private fun playEarcon() {
+        Thread {
+            var tg: ToneGenerator? = null
+            try {
+                tg = ToneGenerator(AudioManager.STREAM_MUSIC, 30)
+                tg.startTone(ToneGenerator.TONE_DTMF_1, 60)
+                Thread.sleep(90)
+                tg.startTone(ToneGenerator.TONE_DTMF_3, 60)
+                Thread.sleep(80)
+            } catch (_: Exception) {
+            } finally {
+                try { tg?.release() } catch (_: Exception) {}
+            }
+        }.apply { isDaemon = true; start() }
+    }
+
     private fun loop(ctx: Context) {
         while (running) {
             // No mic permission: stay off, but keep checking — granting it in Setup
@@ -96,77 +153,107 @@ object WakeSpotter {
                 sleep(3_000)
                 continue
             }
-            // A conversation owns the mic (SpeechRecognizer) and the floor (TTS):
-            // don't capture while Atlas is listening, thinking or speaking.
-            val orb = CompanionState.orbState
-            if (orb == OrbState.LISTENING || orb == OrbState.THINKING || orb == OrbState.SPEAKING) {
-                state.value = "paused: conversation"
-                sleep(400)
-                continue
-            }
-            val kws = spotter(ctx) ?: run { sleep(10_000); null } ?: continue
-
-            val rec = try {
-                val min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-                AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000,
-                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
-                    maxOf(min, 3200) * 2,
-                )
-            } catch (_: Exception) {
-                null
-            }
-            if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
-                rec?.release()
-                state.value = "unavailable: mic busy"
-                sleep(3_000)
-                continue
-            }
-
-            state.value = "listening"
-            val stream = kws.createStream()
-            val buf = ShortArray(1600) // 100 ms at 16 kHz
-            var heard: String? = null
-            try {
-                rec.startRecording()
-                while (running && heard == null) {
-                    // bail out promptly when a conversation starts (mic handoff)
-                    val o = CompanionState.orbState
-                    if (o == OrbState.LISTENING || o == OrbState.THINKING || o == OrbState.SPEAKING) break
-                    val n = rec.read(buf, 0, buf.size)
-                    if (n <= 0) {
-                        sleep(40)
-                        continue
-                    }
-                    val f = FloatArray(n) { buf[it] / 32768f }
-                    stream.acceptWaveform(f, 16000)
-                    while (kws.isReady(stream)) {
-                        kws.decode(stream)
-                        val kw = kws.getResult(stream).keyword
-                        if (kw.isNotBlank()) {
-                            kws.reset(stream)
-                            heard = kw
-                        }
-                    }
+            when (CompanionState.orbState) {
+                // A conversation owns the mic (SpeechRecognizer) while listening /
+                // thinking: don't capture.
+                OrbState.LISTENING, OrbState.THINKING -> {
+                    state.value = "paused: conversation"
+                    sleep(400)
                 }
-            } catch (e: Exception) {
-                Log.w(TAG, "capture loop error: ${e.message}")
-            } finally {
-                try { rec.stop() } catch (_: Exception) {}
-                rec.release()
-                stream.release()
-            }
-
-            if (heard != null) {
-                Log.i(TAG, "Wake word detected: '$heard' — starting conversation")
-                state.value = "woke: $heard"
-                // Same flow as the WAKE broadcast / knob press: user-initiated, so
-                // the media gate is exempt and Quiet resumes after the exchange.
-                Companion.startConversation()
-                sleep(1_200) // let the conversation take the mic before we re-arm
+                // While Atlas speaks, only the strict HEY_ATLAS barge spotter listens.
+                OrbState.SPEAKING -> {
+                    state.value = "paused: speaking (barge-in armed)"
+                    val kws = heySpotter(ctx) ?: run { sleep(3_000); null }
+                    if (kws != null) captureSession(kws, barge = true)
+                }
+                else -> {
+                    state.value = "listening"
+                    val kws = mainSpotter(ctx) ?: run { sleep(10_000); null }
+                    if (kws != null) captureSession(kws, barge = false)
+                }
             }
         }
         state.value = "off"
+    }
+
+    /**
+     * One mic capture session against [kws]. Runs until the orb state leaves the
+     * session's territory (conversation start for the main spotter; speech end for
+     * the barge spotter) or a keyword is heard.
+     */
+    @SuppressLint("MissingPermission")
+    private fun captureSession(kws: KeywordSpotter, barge: Boolean) {
+        val rec = try {
+            val min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                maxOf(min, 3200) * 2,
+            )
+        } catch (_: Exception) {
+            null
+        }
+        if (rec == null || rec.state != AudioRecord.STATE_INITIALIZED) {
+            rec?.release()
+            state.value = "unavailable: mic busy"
+            sleep(3_000)
+            return
+        }
+        val stream = kws.createStream()
+        val buf = ShortArray(1600) // 100 ms at 16 kHz
+        var heard: String? = null
+        try {
+            rec.startRecording()
+            while (running && heard == null) {
+                val o = CompanionState.orbState
+                if (barge) {
+                    if (o != OrbState.SPEAKING) break
+                } else {
+                    if (o == OrbState.LISTENING || o == OrbState.THINKING || o == OrbState.SPEAKING) break
+                }
+                val n = rec.read(buf, 0, buf.size)
+                if (n <= 0) {
+                    sleep(40)
+                    continue
+                }
+                val f = FloatArray(n) { buf[it] / 32768f }
+                stream.acceptWaveform(f, 16000)
+                while (kws.isReady(stream)) {
+                    kws.decode(stream)
+                    val kw = kws.getResult(stream).keyword
+                    if (kw.isNotBlank()) {
+                        kws.reset(stream)
+                        heard = kw
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "capture loop error: ${e.message}")
+        } finally {
+            try { rec.stop() } catch (_: Exception) {}
+            rec.release()
+            stream.release()
+        }
+
+        if (heard == null) return
+        if (barge) {
+            Log.i(TAG, "Barge-in wake detected: '$heard' — cutting speech, listening")
+            Companion.bargeIn()
+        } else {
+            Log.i(TAG, "Wake word detected: '$heard' — starting conversation")
+            state.value = "woke: $heard"
+            val now = System.currentTimeMillis()
+            CompanionState.lastWakeAt = now
+            CompanionState.lastWakeKeyword = heard
+            CompanionState.wakesThisDrive++
+            CompanionState.bump()
+            Prefs.lastWakeAt = now
+            playEarcon()
+            // Same flow as the WAKE broadcast / knob press: user-initiated, so
+            // the media gate is exempt and Quiet resumes after the exchange.
+            Companion.startConversation(fromWake = true)
+        }
+        sleep(1_200) // let the conversation take the mic before we re-arm
     }
 
     private fun sleep(ms: Long) {

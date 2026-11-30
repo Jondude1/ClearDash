@@ -1,0 +1,260 @@
+package com.jondude1.cleardash.companion
+
+import android.Manifest
+import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
+import android.speech.SpeechRecognizer
+import android.util.Log
+import androidx.core.content.ContextCompat
+import com.k2fsa.sherpa.onnx.EndpointConfig
+import com.k2fsa.sherpa.onnx.EndpointRule
+import com.k2fsa.sherpa.onnx.FeatureConfig
+import com.k2fsa.sherpa.onnx.OnlineModelConfig
+import com.k2fsa.sherpa.onnx.OnlineRecognizer
+import com.k2fsa.sherpa.onnx.OnlineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
+import java.io.File
+import java.io.FileOutputStream
+
+/**
+ * On-device speech recognition (v3.1 "offline ears"): a sherpa-onnx streaming
+ * zipformer transducer (English 20M-class, int8 — assets in assets/asr/) fed from
+ * the phone mic. Nothing leaves the phone and nothing needs a network, so the
+ * companion can still hear Jon in a dead zone, where Google's recognizer can't.
+ *
+ * The 42.8 MB encoder is too large to ship through the GitHub API as one blob,
+ * so it lives in assets as four byte-split parts (see assets/asr/MODEL-README.md).
+ * On first use the model is materialized into filesDir/asr/ — encoder parts
+ * concatenated in order, decoder/joiner/tokens copied — the reassembled size is
+ * verified, and the recognizer loads from those real files. Any failure makes
+ * local ASR quietly unavailable; it never crashes the companion.
+ *
+ * One capture session at a time, on its own thread; endpointing comes from the
+ * recognizer's own endpoint rules (≈1.2 s of trailing silence after speech).
+ * Callbacks fire on the capture thread — callers hop threads as needed.
+ */
+object LocalAsr {
+    private const val TAG = "LocalAsr"
+
+    /** Exact size of the reassembled encoder; anything else is a corrupt copy. */
+    private const val ENCODER_SIZE = 42_845_182L
+    private const val ENCODER_PARTS = 4
+
+    private var appCtx: Context? = null
+    private var recognizer: OnlineRecognizer? = null
+    @Volatile private var loadFailed = false
+
+    @Volatile private var capturing = false
+    private var thread: Thread? = null
+    @Volatile private var stopRequested = false
+
+    fun init(context: Context) {
+        appCtx = context.applicationContext
+    }
+
+    /** False only once a load attempt has actually failed; true if loaded or untried. */
+    fun modelUsable(): Boolean = !loadFailed
+
+    /**
+     * Materializes the ASR model as real files under filesDir/asr/ and returns
+     * that directory, or null if it can't be made whole. The encoder ships in
+     * assets as encoder.int8.onnx.part0..part3 (byte-split for transport) and is
+     * concatenated back in order; decoder/joiner/tokens are plain copies. The
+     * reassembled encoder's size is verified against [ENCODER_SIZE] — a mismatch
+     * deletes the file and fails. Runs on the caller's thread; the only caller
+     * path is the capture thread (via [isAvailable]), never the main thread.
+     */
+    private fun ensureModelDir(ctx: Context): File? {
+        return try {
+            val dir = File(ctx.filesDir, "asr")
+            if (!dir.exists() && !dir.mkdirs()) return null
+            val encoder = File(dir, "encoder.int8.onnx")
+            if (!encoder.isFile || encoder.length() != ENCODER_SIZE) {
+                val buf = ByteArray(64 * 1024)
+                FileOutputStream(encoder).use { out ->
+                    for (part in 0 until ENCODER_PARTS) {
+                        ctx.assets.open("asr/encoder.int8.onnx.part$part").use { input ->
+                            while (true) {
+                                val n = input.read(buf)
+                                if (n < 0) break
+                                out.write(buf, 0, n)
+                            }
+                        }
+                    }
+                }
+                if (encoder.length() != ENCODER_SIZE) {
+                    Log.e(TAG, "Reassembled encoder size ${encoder.length()} != $ENCODER_SIZE — discarding")
+                    encoder.delete()
+                    return null
+                }
+                Log.i(TAG, "ASR encoder reassembled into filesDir (${encoder.length()} bytes)")
+            }
+            for (name in listOf("decoder.int8.onnx", "joiner.int8.onnx", "tokens.txt")) {
+                val target = File(dir, name)
+                if (!target.isFile) {
+                    ctx.assets.open("asr/$name").use { input ->
+                        FileOutputStream(target).use { input.copyTo(it) }
+                    }
+                }
+            }
+            dir
+        } catch (e: Throwable) {
+            Log.e(TAG, "Failed to materialize ASR model files", e)
+            null
+        }
+    }
+
+    /** True when the model loads. Tries once; a failure is sticky for the process. */
+    @Synchronized
+    fun isAvailable(): Boolean {
+        if (loadFailed) return false
+        if (recognizer != null) return true
+        val ctx = appCtx ?: return false
+        val modelDir = ensureModelDir(ctx) ?: run {
+            loadFailed = true
+            Log.e(TAG, "ASR model files unavailable — local ASR disabled")
+            return false
+        }
+        return try {
+            recognizer = OnlineRecognizer(
+                null,
+                OnlineRecognizerConfig(
+                    featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
+                    modelConfig = OnlineModelConfig(
+                        transducer = OnlineTransducerModelConfig(
+                            encoder = File(modelDir, "encoder.int8.onnx").absolutePath,
+                            decoder = File(modelDir, "decoder.int8.onnx").absolutePath,
+                            joiner = File(modelDir, "joiner.int8.onnx").absolutePath,
+                        ),
+                        tokens = File(modelDir, "tokens.txt").absolutePath,
+                        numThreads = 2,
+                        modelType = "zipformer",
+                    ),
+                    endpointConfig = EndpointConfig(
+                        rule1 = EndpointRule(mustContainNonSilence = false, minTrailingSilence = 2.4f, minUtteranceLength = 0f),
+                        rule2 = EndpointRule(mustContainNonSilence = true, minTrailingSilence = 1.2f, minUtteranceLength = 0f),
+                        rule3 = EndpointRule(mustContainNonSilence = false, minTrailingSilence = 0f, minUtteranceLength = 20f),
+                    ),
+                    enableEndpoint = true,
+                    decodingMethod = "greedy_search",
+                ),
+            )
+            Log.i(TAG, "Local ASR model loaded")
+            true
+        } catch (e: Throwable) {
+            loadFailed = true
+            Log.e(TAG, "Local ASR model failed to load", e)
+            false
+        }
+    }
+
+    /**
+     * Starts one recognition pass. Mirrors the Voice contract: [onPartial] streams
+     * the live transcript, [onFinal] delivers the finished utterance, [onError]
+     * (SpeechRecognizer error codes) means no usable speech.
+     */
+    fun start(
+        onPartial: (String) -> Unit,
+        onFinal: (String) -> Unit,
+        onError: (Int) -> Unit,
+    ) {
+        val ctx = appCtx ?: run { onError(SpeechRecognizer.ERROR_CLIENT); return }
+        if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            onError(SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS)
+            return
+        }
+        if (capturing) stop()
+        stopRequested = false
+        capturing = true
+        thread = Thread({ capture(onPartial, onFinal, onError) }, "cleardash-asr").also {
+            it.isDaemon = true
+            it.start()
+        }
+    }
+
+    /** Ends the current pass; the capture thread delivers final-or-error as it exits. */
+    fun stop() {
+        stopRequested = true
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun capture(
+        onPartial: (String) -> Unit,
+        onFinal: (String) -> Unit,
+        onError: (Int) -> Unit,
+    ) {
+        // Model load happens here, on the capture thread — never on the caller's.
+        if (!isAvailable()) {
+            capturing = false
+            onError(SpeechRecognizer.ERROR_CLIENT)
+            return
+        }
+        val rec = recognizer ?: run { capturing = false; onError(SpeechRecognizer.ERROR_CLIENT); return }
+        val audio = try {
+            val min = AudioRecord.getMinBufferSize(16000, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+            AudioRecord(
+                MediaRecorder.AudioSource.VOICE_RECOGNITION, 16000,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                maxOf(min, 3200) * 2,
+            )
+        } catch (_: Exception) {
+            null
+        }
+        if (audio == null || audio.state != AudioRecord.STATE_INITIALIZED) {
+            audio?.release()
+            capturing = false
+            onError(SpeechRecognizer.ERROR_AUDIO)
+            return
+        }
+        val stream = rec.createStream()
+        val buf = ShortArray(1600) // 100 ms at 16 kHz
+        var lastText = ""
+        var heardSpeech = false
+        val startedAt = System.currentTimeMillis()
+        var delivered = false
+        try {
+            audio.startRecording()
+            while (!stopRequested) {
+                val now = System.currentTimeMillis()
+                // Overall caps: 7 s of total silence, or a 30 s utterance, ends the pass.
+                if (!heardSpeech && now - startedAt > 7_000) break
+                if (now - startedAt > 30_000) break
+                val n = audio.read(buf, 0, buf.size)
+                if (n <= 0) {
+                    Thread.sleep(30)
+                    continue
+                }
+                val f = FloatArray(n) { buf[it] / 32768f }
+                stream.acceptWaveform(f, 16000)
+                while (rec.isReady(stream)) rec.decode(stream)
+                val text = rec.getResult(stream).text.trim()
+                if (text.isNotEmpty()) {
+                    heardSpeech = true
+                    if (text != lastText) {
+                        lastText = text
+                        onPartial(text)
+                    }
+                }
+                if (rec.isEndpoint(stream)) break
+            }
+            // Flush the tail so the last syllables land in the result.
+            stream.inputFinished()
+            while (rec.isReady(stream)) rec.decode(stream)
+            val finalText = rec.getResult(stream).text.trim()
+            delivered = true
+            if (finalText.isNotBlank()) onFinal(finalText) else onError(SpeechRecognizer.ERROR_NO_MATCH)
+        } catch (e: Exception) {
+            Log.w(TAG, "capture error: ${e.message}")
+            if (!delivered) onError(SpeechRecognizer.ERROR_AUDIO)
+        } finally {
+            try { audio.stop() } catch (_: Exception) {}
+            audio.release()
+            stream.release()
+            capturing = false
+        }
+    }
+}

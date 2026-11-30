@@ -214,6 +214,24 @@ private fun CompanionCard() {
     val orbLabel = remember(compVersion) { CompanionState.pillLabel() }
     val hermesUp = remember(compVersion) { CompanionState.hermesUp }
     val wakeState by WakeSpotter.state.collectAsState()
+    var ttsUrl by remember { mutableStateOf(Prefs.ttsUrl) }
+    var wakeSens by remember { mutableStateOf(Prefs.wakeSensitivity) }
+    // v3.1 diagnostics — Jon's evidence channel, read live off CompanionState
+    val diag = remember(compVersion) {
+        object {
+            val lastWake = CompanionState.lastWakeAt
+            val lastWakeKw = CompanionState.lastWakeKeyword
+            val wakes = CompanionState.wakesThisDrive
+            val emptyWakes = CompanionState.emptyWakesThisDrive
+            val latency = CompanionState.lastHermesLatencyMs
+            val hermesErr = CompanionState.lastHermesError
+            val recognizer = CompanionState.recognizerMode
+            val voice = CompanionState.voiceEngine
+            val home = CompanionState.homeStatus
+            val lastTrip = Prefs.lastTripSummary
+            val lastTripAt = Prefs.lastTripAt
+        }
+    }
 
     SectionCard("Atlas Companion", "Atlas rides along in the car — the same Hermes brain as at home, with car manners. He greets you with real telemetry (at most once an hour), talks, brings up cards, and now and then points out something interesting about where you're driving.") {
         StatusLine("Atlas", orbLabel.removePrefix("ATLAS · "), orbLabel.contains("AT REST") || orbLabel.contains("QUIET"))
@@ -238,6 +256,24 @@ private fun CompanionCard() {
             Pill("Save URL") { Prefs.hermesUrl = url }
             Pill("Talk to Atlas (test)") { Companion.startConversation(ctx) }
         }
+        Text("Wake-word sensitivity", color = C.text, fontSize = 15.sp)
+        Segmented(listOf("Low", "Medium", "High"), listOf("Low", "Medium", "High").indexOf(wakeSens)) { i ->
+            wakeSens = listOf("Low", "Medium", "High")[i]
+            Prefs.wakeSensitivity = wakeSens
+            WakeSpotter.restart(ctx)
+        }
+        Hint("Higher sensitivity hears \"Atlas\" more easily — and false-wakes more. The diagnostics below show the evidence.")
+        OutlinedTextField(
+            value = ttsUrl,
+            onValueChange = { ttsUrl = it },
+            label = { Text("Kokoro voice URL (Atlas Desk)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth(),
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Pill("Save voice URL") { Prefs.ttsUrl = ttsUrl }
+        }
+        Hint("Atlas' home voice, served by Atlas Desk. If it's unreachable, the phone's own voice takes over for the drive. Speech always plays at the car's current volume — Atlas never changes it.")
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
                 Text("Quiet for this drive", color = C.text, fontSize = 15.sp)
@@ -245,6 +281,30 @@ private fun CompanionCard() {
             }
             Switch(checked = quiet, onCheckedChange = { CompanionState.setQuiet(it) })
         }
+        Text("Diagnostics", color = C.text, fontSize = 15.sp)
+        StatusLine(
+            "Last wake",
+            if (diag.lastWake == 0L) "Never"
+            else java.text.SimpleDateFormat("h:mm a", java.util.Locale.US).format(java.util.Date(diag.lastWake)) +
+                if (diag.lastWakeKw.isNotBlank()) " (\"${diag.lastWakeKw}\")" else "",
+            diag.lastWake != 0L,
+        )
+        StatusLine("Wakes this drive", "${diag.wakes}", null)
+        StatusLine("Empty wakes", "${diag.emptyWakes} (woke, heard nothing)", if (diag.emptyWakes == 0) true else null)
+        StatusLine(
+            "Hermes latency",
+            if (diag.latency < 0) "No call yet" else "${diag.latency} ms",
+            null,
+        )
+        StatusLine("Hermes last error", diag.hermesErr.ifBlank { "None" }, diag.hermesErr.isBlank())
+        StatusLine("Recognizer", diag.recognizer, null)
+        StatusLine("Voice engine", diag.voice, null)
+        StatusLine("Home status", diag.home, null)
+        StatusLine(
+            "Last trip",
+            if (diag.lastTrip.isBlank()) "No trip yet" else diag.lastTrip,
+            null,
+        )
     }
 }
 

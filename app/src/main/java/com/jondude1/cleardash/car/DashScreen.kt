@@ -144,10 +144,15 @@ class DashScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback, DefaultLifecyc
      * on the other views a tap flips to the next view, as before.
      */
     override fun onClick(x: Float, y: Float) {
-        if (currentMode == DashMode.COMPANION) {
-            com.jondude1.cleardash.companion.Companion.startConversation()
-        } else {
-            step(1)
+        when {
+            // Barge-in (v3.1): a press while Atlas is speaking cuts him off and
+            // opens the mic — on any view, speech owns the press.
+            com.jondude1.cleardash.companion.CompanionState.orbState ==
+                com.jondude1.cleardash.companion.OrbState.SPEAKING ->
+                com.jondude1.cleardash.companion.Companion.bargeIn()
+            currentMode == DashMode.COMPANION ->
+                com.jondude1.cleardash.companion.Companion.startConversation()
+            else -> step(1)
         }
     }
 

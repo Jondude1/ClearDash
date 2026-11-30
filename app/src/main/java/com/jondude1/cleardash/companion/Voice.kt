@@ -2,6 +2,8 @@ package com.jondude1.cleardash.companion
 
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.MediaPlayer
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -11,41 +13,91 @@ import android.speech.SpeechRecognizer
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import com.jondude1.cleardash.data.Prefs
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Locale
+import java.util.concurrent.Executors
 
 /**
- * Atlas' ears and mouth in the car: Android SpeechRecognizer for input (partial results
- * stream into CompanionState.lastUserLine so the Listening screen shows Jon's words as he
- * says them) and TextToSpeech for replies.
+ * Atlas' ears and mouth in the car.
  *
- * SpeechRecognizer must be created and driven on the main thread; everything here hops
- * to the main handler. TTS inits asynchronously — a line spoken before the engine is
- * ready is kept as [pending] and flushed the moment init completes.
+ * EARS — two recognizers behind one contract (partials stream into
+ * CompanionState.lastUserLine; a final delivers the utterance; any error ends the
+ * pass quietly):
+ *  • the platform SpeechRecognizer (Google's, usually online) — preferred while healthy;
+ *  • LocalAsr, the on-device sherpa recognizer (v3.1) — used automatically when the
+ *    platform recognizer is unavailable, has errored twice, or Hermes is unreachable
+ *    (offline conversation shouldn't depend on Google's ears either).
+ *
+ * MOUTH — two engines:
+ *  • Kokoro via Atlas Desk (Prefs.ttsUrl): POST {"input"} → MP3, played with a
+ *    MediaPlayer. First failure marks Kokoro down for the rest of the drive.
+ *  • the local Android TTS — fallback for any line, and the immediate engine for
+ *    SAFETY lines until Kokoro has proven itself this drive (safety never waits
+ *    on a network).
+ *
+ * VOLUME RULE (Jon, 2026-11-29, binding): the companion NEVER changes any volume
+ * level — no setStreamVolume, no KEY_PARAM_VOLUME, no boost-and-restore. Speech is
+ * pinned to the MEDIA audio channel (TTS audio attributes USAGE_MEDIA, MediaPlayer
+ * the same) and plays at whatever volume the car/phone is already set to. The last
+ * generation's Callouts routed TTS to USAGE_ASSISTANCE_NAVIGATION_GUIDANCE — the
+ * navigation channel, which lives at its own, much louder level on the CX-5 — and
+ * that is why Jon heard speech "way up all the time". Never route speech there.
  */
 object Voice {
     private const val TAG = "Voice"
     private val main = Handler(Looper.getMainLooper())
 
     private var appCtx: Context? = null
+
+    // ── local TTS ──
     private var tts: TextToSpeech? = null
     @Volatile var ttsReady = false
         private set
     private var pending: Pair<String, String>? = null // text, utteranceId
 
+    // ── Kokoro ──
+    private val fetchExec = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "cleardash-kokoro").apply { isDaemon = true }
+    }
+    @Volatile private var kokoroDown = false
+    @Volatile private var kokoroProvenUp = false
+    private var player: MediaPlayer? = null
+    @Volatile private var kokoroUtterance: String? = null
+    @Volatile private var fetchToken = 0
+    private val prefetched = HashMap<String, File>()
+
+    // ── recognizers ──
     private var recognizer: SpeechRecognizer? = null
     @Volatile private var listening = false
+    @Volatile private var platformErrors = 0
 
     /** Fired on the main thread when an utterance finishes (or errors). */
     var onUtteranceDone: ((String) -> Unit)? = null
-    /** Fired once when TTS becomes usable. */
+    /** Fired once when local TTS becomes usable. */
     var onTtsReady: (() -> Unit)? = null
 
     fun init(context: Context) {
-        if (tts != null) return
         appCtx = context.applicationContext
+        LocalAsr.init(context)
+        if (tts != null) return
         tts = TextToSpeech(appCtx) { status ->
             if (status == TextToSpeech.SUCCESS) {
                 tts?.language = Locale.US
+                // Pin speech to the media channel at the car's current volume —
+                // see the VOLUME RULE above. Never a volume/stream override param.
+                try {
+                    tts?.setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build()
+                    )
+                } catch (e: Exception) {
+                    Log.w(TAG, "setAudioAttributes failed: ${e.message}")
+                }
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(id: String?) {}
                     override fun onDone(id: String?) { id?.let { onUtteranceDone?.invoke(it) } }
@@ -53,7 +105,7 @@ object Voice {
                     override fun onError(id: String?, code: Int) { id?.let { onUtteranceDone?.invoke(it) } }
                 })
                 ttsReady = true
-                pending?.let { (text, id) -> speakNow(text, id) }
+                pending?.let { (text, id) -> speakLocalNow(text, id) }
                 pending = null
                 onTtsReady?.invoke()
             } else {
@@ -62,38 +114,226 @@ object Voice {
         }
     }
 
-    /** Speaks [text]; if TTS isn't ready yet the line is queued and spoken when it is. */
-    fun speak(text: String, utteranceId: String) {
+    // ───────────────────────── speech out ─────────────────────────
+
+    /**
+     * Speaks [text] and fires onUtteranceDone([utteranceId]) exactly once when the
+     * line ends (or fails). Engine choice per the class doc; [safety] lines go
+     * local unless Kokoro has already proven up this drive.
+     */
+    fun speak(text: String, utteranceId: String, safety: Boolean = false) {
+        val kokoroEligible = Prefs.ttsUrl.isNotBlank() && !kokoroDown && (!safety || kokoroProvenUp)
+        if (kokoroEligible) {
+            speakKokoro(text, utteranceId)
+        } else {
+            speakLocal(text, utteranceId)
+        }
+    }
+
+    private fun speakLocal(text: String, utteranceId: String) {
+        CompanionState.voiceEngine = "Local TTS"
+        CompanionState.bump()
         if (!ttsReady) {
             pending = text to utteranceId
             return
         }
-        speakNow(text, utteranceId)
+        speakLocalNow(text, utteranceId)
     }
 
-    private fun speakNow(text: String, utteranceId: String) {
+    private fun speakLocalNow(text: String, utteranceId: String) {
+        // null params, always: no KEY_PARAM_VOLUME, no KEY_PARAM_STREAM — the
+        // system plays it on the media channel at the current volume.
         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
     }
 
-    fun stopSpeaking() {
-        tts?.stop()
+    /** Fetches a line's MP3 ahead of time (streaming replies fetch chunk N+1 while N plays). */
+    fun prefetch(text: String, utteranceId: String) {
+        if (Prefs.ttsUrl.isBlank() || kokoroDown) return
+        val token = fetchToken
+        fetchExec.execute {
+            val f = fetchKokoro(text, utteranceId, readTimeoutMs = 8_000) ?: return@execute
+            synchronized(prefetched) {
+                if (token == fetchToken) prefetched[utteranceId] = f else f.delete()
+            }
+        }
     }
+
+    private fun speakKokoro(text: String, utteranceId: String) {
+        val cached = synchronized(prefetched) { prefetched.remove(utteranceId) }
+        if (cached != null) {
+            playKokoro(cached, utteranceId, text)
+            return
+        }
+        val token = ++fetchToken
+        fetchExec.execute {
+            val f = fetchKokoro(text, utteranceId, readTimeoutMs = 4_000)
+            main.post {
+                if (token != fetchToken) {
+                    // Stopped/barge-in while fetching: discard the audio but still
+                    // close the utterance so no waiter hangs (stale ids are ignored).
+                    f?.delete()
+                    onUtteranceDone?.invoke(utteranceId)
+                    return@post
+                }
+                if (f == null) {
+                    // First Kokoro failure of the drive: local voice takes over for
+                    // this line and every line after — no repeated stalls.
+                    kokoroDown = true
+                    Log.w(TAG, "Kokoro unreachable — local TTS for the rest of the drive")
+                    speakLocal(text, utteranceId)
+                } else {
+                    playKokoro(f, utteranceId, text)
+                }
+            }
+        }
+    }
+
+    /** Blocking fetch; returns the MP3 file or null on any failure. */
+    private fun fetchKokoro(text: String, utteranceId: String, readTimeoutMs: Int): File? {
+        val ctx = appCtx ?: return null
+        return try {
+            val conn = URL(Prefs.ttsUrl).openConnection() as HttpURLConnection
+            conn.requestMethod = "POST"
+            conn.connectTimeout = 1_500
+            conn.readTimeout = readTimeoutMs
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            val body = org.json.JSONObject().put("input", text).toString()
+            conn.outputStream.use { it.write(body.toByteArray(Charsets.UTF_8)) }
+            if (conn.responseCode !in 200..299) {
+                Log.w(TAG, "Kokoro replied ${conn.responseCode}")
+                return null
+            }
+            val bytes = conn.inputStream.use { it.readBytes() }
+            if (bytes.size < 100) return null
+            val dir = File(ctx.cacheDir, "kokoro").apply { mkdirs() }
+            File(dir, "$utteranceId.mp3").apply { writeBytes(bytes) }
+        } catch (e: Exception) {
+            Log.w(TAG, "Kokoro fetch failed: ${e.message}")
+            null
+        }
+    }
+
+    private fun playKokoro(file: File, utteranceId: String, text: String) {
+        main.post {
+            releasePlayer()
+            kokoroProvenUp = true
+            CompanionState.voiceEngine = "Kokoro"
+            CompanionState.bump()
+            val mp = MediaPlayer()
+            player = mp
+            kokoroUtterance = utteranceId
+            try {
+                // Media channel, current volume, and deliberately NO setVolume()
+                // call and NO audio-focus request — see the VOLUME RULE.
+                mp.setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                mp.setDataSource(file.absolutePath)
+                mp.setOnCompletionListener {
+                    if (kokoroUtterance == utteranceId) {
+                        kokoroUtterance = null
+                        onUtteranceDone?.invoke(utteranceId)
+                    }
+                    file.delete()
+                }
+                mp.setOnErrorListener { _, _, _ ->
+                    if (kokoroUtterance == utteranceId) {
+                        kokoroUtterance = null
+                        // A fetched file that won't play: say the line locally
+                        // instead of losing it.
+                        speakLocal(text, utteranceId)
+                    }
+                    file.delete()
+                    true
+                }
+                mp.prepareAsync()
+                mp.setOnPreparedListener { it.start() }
+            } catch (e: Exception) {
+                Log.w(TAG, "Kokoro play failed: ${e.message}")
+                kokoroUtterance = null
+                file.delete()
+                speakLocal(text, utteranceId)
+            }
+        }
+    }
+
+    private fun releasePlayer() {
+        try { player?.stop() } catch (_: Exception) {}
+        try { player?.release() } catch (_: Exception) {}
+        player = null
+    }
+
+    fun stopSpeaking() {
+        fetchToken++ // in-flight fetches discard their results
+        synchronized(prefetched) {
+            prefetched.values.forEach { it.delete() }
+            prefetched.clear()
+        }
+        val inFlight = kokoroUtterance
+        kokoroUtterance = null
+        main.post { releasePlayer() }
+        tts?.stop()
+        // MediaPlayer.stop() doesn't reliably fire completion; unblock any waiter.
+        if (inFlight != null) onUtteranceDone?.invoke(inFlight)
+    }
+
+    // ───────────────────────── speech in ─────────────────────────
 
     val recognizerAvailable: Boolean
         get() = appCtx?.let { SpeechRecognizer.isRecognitionAvailable(it) } ?: false
 
+    /** True when either ear can plausibly work (platform, or the local model). */
+    val canListen: Boolean
+        get() = recognizerAvailable || LocalAsr.modelUsable()
+
     /**
      * Starts one recognition pass. [onPartial] streams the live transcript, [onFinal]
-     * delivers the finished utterance, [onError] fires for no-match / no-input / network
-     * errors (callers treat all of them as "conversation over, quietly").
+     * delivers the finished utterance, [onError] fires for no-match / no-input /
+     * network errors (callers treat all of them as "conversation over, quietly").
+     * Engine choice per the class doc; CompanionState.recognizerMode tracks it.
      */
     fun startListening(onPartial: (String) -> Unit, onFinal: (String) -> Unit, onError: (Int) -> Unit) {
-        val ctx = appCtx ?: return
+        val ctx = appCtx ?: run { onError(SpeechRecognizer.ERROR_CLIENT); return }
+        val platformOk = SpeechRecognizer.isRecognitionAvailable(ctx)
+        val preferLocal = !platformOk || platformErrors >= 2 || !CompanionState.hermesUp
+        if (preferLocal && LocalAsr.modelUsable()) {
+            setRecognizerMode("Local ASR")
+            listening = true
+            LocalAsr.start(
+                onPartial = onPartial,
+                onFinal = { t -> listening = false; onFinal(t) },
+                onError = { e -> listening = false; onError(e) },
+            )
+            return
+        }
+        if (!platformOk) {
+            // Last resort: try the local model even if a previous load failed is
+            // pointless (loadFailed is sticky) — report the client error.
+            onError(SpeechRecognizer.ERROR_CLIENT)
+            return
+        }
+        setRecognizerMode("Online")
+        startPlatformListening(ctx, onPartial, onFinal, onError)
+    }
+
+    private fun setRecognizerMode(mode: String) {
+        if (CompanionState.recognizerMode != mode) {
+            CompanionState.recognizerMode = mode
+            CompanionState.bump()
+        }
+    }
+
+    private fun startPlatformListening(
+        ctx: Context,
+        onPartial: (String) -> Unit,
+        onFinal: (String) -> Unit,
+        onError: (Int) -> Unit,
+    ) {
         main.post {
-            if (!SpeechRecognizer.isRecognitionAvailable(ctx)) {
-                onError(SpeechRecognizer.ERROR_CLIENT)
-                return@post
-            }
             try {
                 if (recognizer == null) recognizer = SpeechRecognizer.createSpeechRecognizer(ctx)
                 val rec = recognizer!!
@@ -112,6 +352,7 @@ object Voice {
                     }
                     override fun onResults(results: Bundle?) {
                         listening = false
+                        platformErrors = 0
                         val t = results
                             ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             ?.firstOrNull()
@@ -119,6 +360,7 @@ object Voice {
                     }
                     override fun onError(error: Int) {
                         listening = false
+                        platformErrors = minOf(platformErrors + 1, 10)
                         onError(error)
                     }
                 })
@@ -136,12 +378,14 @@ object Voice {
             } catch (e: Exception) {
                 Log.w(TAG, "startListening failed: ${e.message}")
                 listening = false
+                platformErrors = minOf(platformErrors + 1, 10)
                 onError(SpeechRecognizer.ERROR_CLIENT)
             }
         }
     }
 
     fun stopListening() {
+        LocalAsr.stop()
         main.post {
             try { recognizer?.stopListening() } catch (_: Exception) {}
             listening = false
@@ -149,10 +393,13 @@ object Voice {
     }
 
     fun destroy() {
+        LocalAsr.stop()
         main.post {
             try { recognizer?.destroy() } catch (_: Exception) {}
             recognizer = null
         }
+        fetchToken++
+        releasePlayer()
         tts?.stop()
         tts?.shutdown()
         tts = null

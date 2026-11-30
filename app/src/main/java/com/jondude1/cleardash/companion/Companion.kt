@@ -10,18 +10,23 @@ import androidx.core.content.ContextCompat
 import com.jondude1.cleardash.data.CarAlert
 import com.jondude1.cleardash.data.DataHub
 import com.jondude1.cleardash.data.Geo
+import com.jondude1.cleardash.data.MediaSource
 import com.jondude1.cleardash.data.Prefs
 import com.jondude1.cleardash.data.Severity
 import com.jondude1.cleardash.data.VehicleState
 import com.jondude1.cleardash.data.Wheel
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
@@ -63,9 +68,18 @@ object Companion {
     @Volatile private var chatterInFlight = false
 
     @Volatile private var conversationActive = false
-    private var utteranceSeq = 0
+    private val utteranceSeq = AtomicInteger(0)
     @Volatile private var currentUtterance: String? = null
     @Volatile private var currentUtteranceFollowUp = false
+
+    // v3.1: streaming reply bookkeeping. Each spoken chunk registers a deferred
+    // here; onSpoken completes it instead of running the follow-up logic (the
+    // stream consumer owns the conversation while a reply is streaming).
+    private val utteranceWaiters = ConcurrentHashMap<String, CompletableDeferred<Unit>>()
+    @Volatile private var replyJob: Job? = null
+    /** True when the live conversation began with the wake word (empty-wake evidence). */
+    @Volatile private var conversationFromWake = false
+    @Volatile private var heardUtterance = false
 
     private var retryJob: Job? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -109,6 +123,16 @@ object Companion {
         lastChatterRoad = null
         usedChatterSubjects.clear()
         chatterInFlight = false
+        // v3.1 per-drive diagnostics + trip tracker reset
+        CompanionState.wakesThisDrive = 0
+        CompanionState.emptyWakesThisDrive = 0
+        CompanionState.lastWakeAt = Prefs.lastWakeAt
+        CompanionState.lastWakeKeyword = ""
+        CompanionState.homeStatus = "—"
+        conversationFromWake = false
+        heardUtterance = false
+        TripTracker.reset()
+        TripTracker.onTripEnd = { headline, sub, summary -> onTripDebrief(headline, sub, summary) }
 
         val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         scope = sc
@@ -142,6 +166,23 @@ object Companion {
             while (isActive) {
                 delay(5_000)
                 maybeChatter()
+            }
+        }
+        // Trip tracker: fed a state tick every 2 s; a finished trip debriefs once.
+        sc.launch {
+            while (isActive) {
+                TripTracker.onTick(DataHub.state.value)
+                delay(2_000)
+            }
+        }
+        // HOME orbit satellite: a lightweight Hermes poll every 5 minutes for a
+        // ≤3-word home status. Deliberately NOT part of the conversation — it
+        // never enters history and is skipped while Hermes is down.
+        sc.launch {
+            delay(45_000)
+            while (isActive) {
+                pollHomeStatus()
+                delay(300_000)
             }
         }
         // Low-fuel line: once per drive at the ≤15% crossing (re-arms after a refuel).
@@ -178,6 +219,9 @@ object Companion {
     fun stop() {
         started = false
         conversationActive = false
+        replyJob?.cancel()
+        replyJob = null
+        TripTracker.onTripEnd = null
         WakeSpotter.stop()
         retryJob?.cancel()
         retryJob = null
@@ -189,8 +233,13 @@ object Companion {
     // ───────────────────────── conversation entry points ─────────────────────────
 
     /** Knob press on the Companion view, the WAKE broadcast, or Setup's test button. */
-    fun startConversation(context: Context? = null) {
+    fun startConversation(context: Context? = null, fromWake: Boolean = false) {
         if (context != null) ensureVoice(context)
+        // Pressing talk while Atlas is speaking is a barge-in, not a fresh start.
+        if (CompanionState.orbState == OrbState.SPEAKING) {
+            bargeIn()
+            return
+        }
         val ctx = appCtx ?: return
         if (ContextCompat.checkSelfPermission(ctx, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             CompanionState.setCard(
@@ -198,15 +247,42 @@ object Companion {
             )
             return
         }
-        if (!Voice.recognizerAvailable) {
+        if (!Voice.canListen) {
             CompanionState.setCard(
                 CompCard("ATLAS", "No voice recognition on this phone", "Atlas can still greet and announce — it just can't hear you.", CardKind.INFO)
             )
             return
         }
+        conversationFromWake = fromWake
+        heardUtterance = false
         conversationActive = true
         Voice.stopSpeaking()
         currentUtterance = null
+        CompanionState.lastUserLine = ""
+        CompanionState.bump()
+        CompanionState.setOrb(OrbState.LISTENING)
+        listen(followUp = false)
+    }
+
+    /**
+     * Barge-in (v3.1): Jon talks over Atlas — knob press or a strict "Hey Atlas"
+     * from the barge spotter while SPEAKING. Speech stops immediately (local TTS,
+     * Kokoro playback and any in-flight stream), and the ears open.
+     */
+    fun bargeIn() {
+        if (CompanionState.orbState != OrbState.SPEAKING) {
+            startConversation()
+            return
+        }
+        Log.i(TAG, "Barge-in — cutting speech, listening")
+        replyJob?.cancel()
+        replyJob = null
+        utteranceWaiters.clear()
+        Voice.stopSpeaking()
+        currentUtterance = null
+        conversationFromWake = false
+        heardUtterance = false
+        conversationActive = true
         CompanionState.lastUserLine = ""
         CompanionState.bump()
         CompanionState.setOrb(OrbState.LISTENING)
@@ -220,7 +296,16 @@ object Companion {
                 CompanionState.bump()
             },
             onFinal = { text -> handleUtterance(text) },
-            onError = { endConversation() },
+            onError = {
+                // A wake that produced no speech at all is false-wake evidence.
+                if (conversationFromWake && !heardUtterance) {
+                    conversationFromWake = false
+                    CompanionState.emptyWakesThisDrive++
+                    CompanionState.bump()
+                    Log.i(TAG, "Empty wake (no speech heard) — ${CompanionState.emptyWakesThisDrive} this drive")
+                }
+                endConversation()
+            },
         )
     }
 
@@ -235,6 +320,7 @@ object Companion {
 
     private fun handleUtterance(raw: String) {
         val text = raw.trim()
+        heardUtterance = true
         CompanionState.lastUserLine = text
         CompanionState.bump()
         val t = text.lowercase()
@@ -282,8 +368,72 @@ object Companion {
                     CompCard("CAR HEALTH", carHealthHeadline(s), carHealthSpoken(s), CardKind.INFO),
                 )
             }
+            // Media control (v3.1): only short, clearly media-directed utterances,
+            // so a sentence like "play the news from Hermes" is never hijacked.
+            mediaIntent(t, s) != null -> mediaIntent(t, s)!!.invoke()
+            t.contains("where am i") || t.contains("where are we") ||
+                t.contains("what road") || t.contains("which road") -> {
+                val road = s.roadName
+                val heading = s.headingDeg?.let { compassName(it) }
+                val spoken = when {
+                    road != null && heading != null -> "You're on $road, heading $heading."
+                    road != null -> "You're on $road."
+                    s.gpsOk && s.lat != null && s.lon != null ->
+                        "I don't have this road's name, but GPS puts us at ${"%.2f".format(s.lat)}, ${"%.2f".format(s.lon)}" +
+                            (heading?.let { ", heading $it." } ?: ".")
+                    else -> "I don't have a GPS fix right now, so I can't say where we are."
+                }
+                localReply(spoken, CompCard("WHERE YOU ARE", road ?: "Position", spoken, CardKind.INFO))
+            }
             else -> askHermes(text)
         }
+    }
+
+    /**
+     * Returns the media action for a short command utterance, or null when the
+     * utterance isn't clearly a media command. Guards: ≤5 words, no question
+     * words, and pause/play only fire when they'd actually change something
+     * (MediaSource.playPause is a blind toggle).
+     */
+    private fun mediaIntent(t: String, s: VehicleState): (() -> Unit)? {
+        val clean = t.trim('.', '!', '?', ' ')
+        val words = clean.split(Regex("\\s+")).filter { it.isNotBlank() }
+        if (words.isEmpty() || words.size > 5) return null
+        if (clean.contains("what") || clean.contains("which") || clean.contains("who")) return null
+        val media = s.media ?: return null
+        val card = CompCard(
+            "MEDIA",
+            media.title.ifBlank { media.appName },
+            listOf(media.artist, media.appName).filter { it.isNotBlank() }.distinct().joinToString(" · "),
+            CardKind.INFO,
+        )
+        return when {
+            clean.contains("pause") && media.playing -> ({
+                MediaSource.playPause()
+                localReply("Paused.", card)
+            })
+            (words.contains("play") || words.contains("resume")) && !media.playing -> ({
+                MediaSource.playPause()
+                localReply("Playing.", card)
+            })
+            clean.contains("next") && (words.size <= 3 || clean.contains("track") ||
+                clean.contains("chapter") || clean.contains("song")) -> ({
+                MediaSource.forward()
+                localReply(if (media.longForm) "Forward a bit." else "Next.", card)
+            })
+            clean.contains("previous") || clean.contains("skip back") ||
+                clean.contains("last chapter") || clean.contains("last track") ||
+                clean == "go back" -> ({
+                MediaSource.back()
+                localReply(if (media.longForm) "Back a bit." else "Previous.", card)
+            })
+            else -> null
+        }
+    }
+
+    private fun compassName(deg: Float): String {
+        val dirs = listOf("north", "north-east", "east", "south-east", "south", "south-west", "west", "north-west")
+        return dirs[((deg / 45f).roundToInt() % 8 + 8) % 8]
     }
 
     private fun localReply(spoken: String, card: CompCard) {
@@ -293,11 +443,47 @@ object Companion {
         speak(SpeechKind.EXCHANGE, spoken, followUp = true)
     }
 
+    /**
+     * Hermes conversation, streaming first (v3.1): sentence chunks are spoken as
+     * they arrive — chunk 1 starts while Hermes is still writing the rest — and
+     * the full text lands in history/card exactly as the plain path did. If the
+     * stream fails before a single sentence, fall back to the plain chat call;
+     * if it dies mid-reply, the sentences already spoken ARE the reply.
+     */
     private fun askHermes(userText: String) {
         CompanionState.setOrb(OrbState.THINKING)
         val sc = scope ?: CoroutineScope(SupervisorJob() + Dispatchers.IO).also { scope = it }
-        sc.launch(Dispatchers.IO) {
-            val reply = HermesClient.chat(systemPrompt(), history.toList(), userText)
+        replyJob?.cancel()
+        replyJob = sc.launch(Dispatchers.IO) {
+            val chunks = Channel<Pair<String, String>>(Channel.UNLIMITED)
+            val spokenText = StringBuilder()
+            val speaker = launch {
+                var held: Pair<String, String>? = null
+                while (isActive) {
+                    val item = held ?: chunks.receiveCatching().getOrNull() ?: break
+                    held = null
+                    // Fetch the next chunk's Kokoro audio while this one plays.
+                    val next = chunks.tryReceive().getOrNull()
+                    if (next != null) {
+                        Voice.prefetch(next.second, next.first)
+                        held = next
+                    }
+                    speakChunkAndWait(item.first, item.second)
+                }
+            }
+            val streamed = HermesClient.chatStream(systemPrompt(), history.toList(), userText) { sentence ->
+                spokenText.append(sentence).append(' ')
+                val id = "utt-${utteranceSeq.incrementAndGet()}"
+                chunks.trySend(id to sentence)
+            }
+            chunks.close()
+            speaker.join()
+
+            val reply: String? = when {
+                streamed != null -> streamed
+                spokenText.isNotBlank() -> spokenText.toString().trim() // stream died mid-reply
+                else -> HermesClient.chat(systemPrompt(), history.toList(), userText) // stream never started
+            }
             if (reply == null) {
                 onHermesDown()
                 CompanionState.lastAtlasLine = "I've lost the house — I'll keep trying."
@@ -319,7 +505,34 @@ object Companion {
             val headline = reply.substring(0, cut).trim()
             val sub = reply.substring(cut).trim().take(90)
             CompanionState.setCard(CompCard("ATLAS", headline, sub, CardKind.INFO))
-            speak(SpeechKind.EXCHANGE, reply, followUp = true)
+            if (spokenText.isBlank()) {
+                // The fallback chat path produced the reply — nothing spoken yet.
+                speak(SpeechKind.EXCHANGE, reply, followUp = true)
+            } else {
+                // Streamed reply already spoken chunk by chunk: run the same
+                // follow-up window the single-utterance path ends with.
+                if (CompanionState.orbState == OrbState.SPEAKING) {
+                    CompanionState.setOrb(if (CompanionState.hermesUp) OrbState.IDLE else OrbState.OFFLINE)
+                }
+                if (conversationActive) {
+                    CompanionState.setOrb(OrbState.LISTENING)
+                    listen(followUp = true)
+                }
+            }
+        }
+    }
+
+    /** Speaks one streamed chunk and suspends until Voice reports it done. */
+    private suspend fun speakChunkAndWait(id: String, chunk: String) {
+        val deferred = CompletableDeferred<Unit>()
+        utteranceWaiters[id] = deferred
+        currentUtterance = id
+        CompanionState.setOrb(OrbState.SPEAKING)
+        Voice.speak(chunk, id)
+        try {
+            deferred.await()
+        } finally {
+            utteranceWaiters.remove(id)
         }
     }
 
@@ -353,21 +566,28 @@ object Companion {
     }
 
     private fun speakNow(kind: SpeechKind, text: String, followUp: Boolean = false) {
-        val id = "utt-${++utteranceSeq}"
+        val id = "utt-${utteranceSeq.incrementAndGet()}"
         currentUtterance = id
         currentUtteranceFollowUp = followUp
         if (Voice.ttsReady) {
             CompanionState.setOrb(OrbState.SPEAKING)
-            Voice.speak(text, id)
+            Voice.speak(text, id, safety = kind == SpeechKind.SAFETY)
         } else {
             // No TTS (yet): queue it in Voice and treat the line as done shortly,
             // so follow-up listening still arms and the orb never sticks on SPEAKING.
-            Voice.speak(text, id)
+            Voice.speak(text, id, safety = kind == SpeechKind.SAFETY)
             mainHandler.postDelayed({ onSpoken(id) }, 900)
         }
     }
 
     private fun onSpoken(id: String) {
+        // Streaming chunks complete their waiter and nothing else — the stream
+        // consumer owns orb state and the follow-up window while a reply streams.
+        utteranceWaiters.remove(id)?.let { waiter ->
+            if (currentUtterance == id) currentUtterance = null
+            waiter.complete(Unit)
+            return
+        }
         if (currentUtterance != id) return
         currentUtterance = null
         val followUp = currentUtteranceFollowUp
@@ -468,6 +688,13 @@ object Companion {
         if (!s.gpsOk || lat == null || lon == null) return
 
         val now = System.currentTimeMillis()
+        // Never talk over an upcoming maneuver: a nav next-turn within 0.3 mi
+        // silences chatter for this cycle (the turn prompt owns the floor).
+        val navSoon = s.nav?.takeIf { now - it.updatedAt < 5 * 60_000 }
+        if (navSoon != null) {
+            val miles = navDistanceMiles(navSoon.distance)
+            if (miles != null && miles < 0.3) return
+        }
         if (now - lastChatterAt < 240_000L) return // ~4-minute cap between attempts
         val road = s.roadName
         val roadChanged = road != null && road != lastChatterRoad
@@ -484,8 +711,7 @@ object Companion {
         chatterInFlight = true
 
         val heading = s.headingDeg?.let { deg ->
-            val dirs = listOf("north", "north-east", "east", "south-east", "south", "south-west", "west", "north-west")
-            "heading ${dirs[((deg / 45f).roundToInt() % 8 + 8) % 8]} (${deg.roundToInt()}°)"
+            "heading ${compassName(deg)} (${deg.roundToInt()}°)"
         } ?: "heading unknown"
         val navStreet = s.nav?.takeIf { now - it.updatedAt < 5 * 60_000 }?.instruction?.takeIf { it.isNotBlank() }
         val used = if (usedChatterSubjects.isEmpty()) "nothing yet"
@@ -535,6 +761,55 @@ object Companion {
                 chatterInFlight = false
             }
         }
+    }
+
+    /** Parses a nav distance string ("0.2 mi", "1,000 ft", "300 m", "1.2 km") to miles. */
+    private fun navDistanceMiles(distance: String): Double? {
+        val num = distance.replace(",", "").filter { it.isDigit() || it == '.' }.toDoubleOrNull() ?: return null
+        return when {
+            distance.contains("mi") -> num
+            distance.contains("ft") -> num / 5280.0
+            distance.contains("km") -> num * 0.621371
+            distance.contains("m") -> num / 1609.34
+            else -> null
+        }
+    }
+
+    // ───────────────────────── home orbit poll + trip debrief ─────────────────────────
+
+    /**
+     * The HOME orbit satellite's data (v3.1): every 5 minutes, one short Hermes
+     * call — dedicated prompt, NO conversation history, result never enters the
+     * conversation — for a ≤3-word status like "ALL LOCKED" or "JENNA HOME".
+     * Skipped while Hermes is down; failures keep the last value.
+     */
+    private fun pollHomeStatus() {
+        if (!CompanionState.hermesUp) return
+        val sc = scope ?: return
+        sc.launch(Dispatchers.IO) {
+            val reply = HermesClient.chat(
+                "You are Atlas, answering for a car dashboard orbit label. Reply with ONLY a home status of at most three words, in caps — for example ALL LOCKED, JENNA HOME, LIGHTS ON, DOOR OPEN. No punctuation, no explanation. If you do not know the home status, reply with exactly —",
+                emptyList(),
+                "Home status, three words max.",
+                recordDiagnostics = false,
+            ) ?: return@launch
+            val clean = reply.trim().trim('"', '.', ' ').uppercase().take(24)
+            if (clean.isNotBlank() && clean != "—") {
+                CompanionState.homeStatus = clean
+                CompanionState.bump()
+            }
+        }
+    }
+
+    /** TripTracker finished a real trip: card + one spoken line (PROACTIVE rules). */
+    private fun onTripDebrief(headline: String, sub: String, summary: String) {
+        Prefs.lastTripSummary = summary
+        Prefs.lastTripAt = System.currentTimeMillis()
+        CompanionState.setCard(CompCard("TRIP", headline, sub, CardKind.INFO))
+        val spoken = "That's the trip: $headline." + if (sub.isNotEmpty()) " $sub." else ""
+        // PROACTIVE: Quiet reduces this to the card alone; the media gate holds
+        // or drops the line — the card already conveyed it either way.
+        speak(SpeechKind.PROACTIVE, spoken)
     }
 
     // ───────────────────────── proactive alerts ─────────────────────────

@@ -35,6 +35,21 @@ object CompanionState {
     @Volatile var lastAtlasLine: String = ""
     @Volatile var hermesUp: Boolean = true
 
+    // ── v3.1 diagnostics (Setup's evidence channel; in-memory except where noted) ──
+    /** ≤3-word home status for the Companion view's HOME orbit satellite. */
+    @Volatile var homeStatus: String = "—"
+    @Volatile var lastWakeAt: Long = 0L
+    @Volatile var lastWakeKeyword: String = ""
+    @Volatile var wakesThisDrive: Int = 0
+    /** Wakes followed by no recognized speech — the false-wake evidence counter. */
+    @Volatile var emptyWakesThisDrive: Int = 0
+    @Volatile var lastHermesLatencyMs: Long = -1L
+    @Volatile var lastHermesError: String = ""
+    /** "Online" (platform SpeechRecognizer) or "Local ASR" (on-device sherpa). */
+    @Volatile var recognizerMode: String = "Online"
+    /** "Kokoro" or "Local TTS" — the engine that spoke the most recent line. */
+    @Volatile var voiceEngine: String = "Local TTS"
+
     private val _version = MutableStateFlow(0)
     /** Bumped on every visible change so Compose screens can re-read the volatiles. */
     val version: StateFlow<Int> = _version

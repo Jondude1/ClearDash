@@ -103,4 +103,48 @@ object Prefs {
         sp.edit().putLong("last_greeting_at", now).commit()
         _version.value++
     }
+
+    // Atlas Companion (v3.1)
+    /**
+     * Kokoro TTS endpoint on Atlas Desk (Nexus, tailnet): POST {"input": text} → MP3.
+     * Blank = local Android TTS only. Speech NEVER changes any volume level (Jon's
+     * rule) — Kokoro audio plays on the media stream at the car's current volume.
+     */
+    var ttsUrl: String
+        get() = sp.getString("tts_url", null)?.takeIf { it.isNotBlank() } ?: "http://100.65.202.81:3001/api/tts"
+        set(v) = edit { putString("tts_url", v.trim().trimEnd('/')) }
+
+    /** Wake-word sensitivity: "Low" / "Medium" / "High" (default Medium). */
+    var wakeSensitivity: String
+        get() = sp.getString("wake_sens", null) ?: "Medium"
+        set(v) = edit { putString("wake_sens", v) }
+
+    /** sherpa KWS threshold for the chosen sensitivity. Higher = LESS sensitive. */
+    val wakeThreshold: Float
+        get() = when (wakeSensitivity) {
+            "Low" -> 0.30f
+            "High" -> 0.08f
+            else -> 0.18f
+        }
+
+    /** Keywords asset matching the chosen sensitivity (per-keyword #threshold baked in). */
+    val wakeKeywordsFile: String
+        get() = when (wakeSensitivity) {
+            "Low" -> "kws/kw_low.txt"
+            "High" -> "kws/kw_high.txt"
+            else -> "kws/kw_med.txt"
+        }
+
+    /** When the wake word last fired (ms), persisted for the Setup diagnostics. */
+    var lastWakeAt: Long
+        get() = sp.getLong("last_wake_at", 0L)
+        set(v) { sp.edit().putLong("last_wake_at", v).apply() }
+
+    /** Last completed trip's debrief line + when it ended (Setup diagnostics). */
+    var lastTripSummary: String
+        get() = sp.getString("last_trip", "") ?: ""
+        set(v) = edit { putString("last_trip", v) }
+    var lastTripAt: Long
+        get() = sp.getLong("last_trip_at", 0L)
+        set(v) = edit { putLong("last_trip_at", v) }
 }

@@ -791,7 +791,7 @@ class DashRenderer {
         val media = s.media
         val sats = listOf(
             Triple("NAV", if (nav != null) nav.distance.ifEmpty { "ROUTE" } else "NO ROUTE", nav != null),
-            Triple("HOME", "—", false),
+            Triple("HOME", CompanionState.homeStatus, CompanionState.homeStatus != "—"),
             Triple("MUSIC", when { media == null -> "—"; media.playing -> "PLAYING"; else -> "PAUSED" }, media?.playing == true),
             Triple("PHONE", "—", false),
         )
