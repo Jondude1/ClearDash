@@ -6,11 +6,17 @@ import kotlin.random.Random
 
 /**
  * The car face's brain (spec H): a RoboEyes-style character whose expression is
- * carried ONLY by the two eye bars — height, width, rotation, spacing, gaze —
- * plus the whole-face tilt and lean. NO lid/brow shapes of any kind (Jon's
- * ruling, 2026-11-30). This is a faithful port of the reference prototype
- * (cleardash-mockups/face-prototype-v5.html): same poses, same spring constants,
- * same blink engine, same acting specials.
+ * carried by the two eye bars — height, width, rotation, spacing, gaze — plus
+ * the whole-face tilt and lean, and the RoboEyes DEFAULT eyelid overlays
+ * (flat background-colored rects; Jon approved the library defaults,
+ * 2026-11-30 — his earlier rejection was a different custom brow treatment,
+ * and brows remain banned). Poses come from the reference prototype
+ * (cleardash-mockups/face-prototype-v5.html); movement follows the FluxGarage
+ * RoboEyes DEFAULTS (Jon's ruling, 2026-11-30): autoblink every 1–5 s, idle
+ * gaze wandering to a new random target every 1–4 s, curiosity (the outer eye
+ * grows when looking sideways), confused = rapid side-to-side shake, laugh =
+ * rapid vertical bounce, and snappy near-critically-damped target chases
+ * instead of long spring overshoots (numeric behavior only; no library code).
  *
  * The renderer calls [frame] once per drawn frame; Companion fires [react]
  * one-shots and sets the held flags. All state lives here so the renderer stays
@@ -22,8 +28,8 @@ object FaceEngine {
         CARD_GLANCE,   // eyes flick toward the card that just appeared (~800 ms)
         STARTLE,       // hard brake / pothole jolt: snap tall, recoil, shaky settle
         TURN_LEFT, TURN_RIGHT,
-        CONFUSED,      // WALL-E head tilt, left… then right (once per exchange)
-        DELIGHTED,     // rare and earned: rotation + bounce
+        CONFUSED,      // rapid side-to-side shake (RoboEyes anim_confused)
+        DELIGHTED,     // rare and earned: rotation + laugh bounce (anim_laugh)
         SHRUG,         // card timed out unanswered: one soft dip, once per drive
         NOD,           // acknowledging nod-blink when Jon answers
         ACCEL_LIFT,    // strong acceleration: brief eager lift
@@ -43,26 +49,28 @@ object FaceEngine {
     ) = Pose(h, w, gx, gy, tilt, lean, rot, gap, floatArrayOf(r.toFloat(), g.toFloat(), b.toFloat()), sac)
 
     // Poses verbatim from face-prototype-v5.html (colors: idle blue, listening
-    // gold, thinking violet, speaking white — the canonical car swap).
+    // gold, thinking violet, speaking white — the canonical car swap), except
+    // gap: rescaled ×0.82 (baseline 50→41) so the drawn inner-edge spacing
+    // matches the RoboEyes default ≈0.28 × eye width for the square eyes.
     private val POSES = mapOf(
-        "idle" to pose(.84f, 1f, 0f, 0f, 0f, 1f, 0f, 50f, 121, 201, 242, 1f),
-        "listening" to pose(1.0f, 1.05f, -.2f, 0f, -2.5f, 1.04f, 0f, 50f, 255, 215, 106, .3f),
-        "thinking" to pose(.66f, 1.05f, .8f, -.6f, 4f, .99f, 0f, 50f, 183, 140, 255, .5f),
-        "speaking" to pose(.92f, 1f, 0f, .04f, 0f, 1.01f, 0f, 50f, 238, 244, 255, .3f),
-        "card" to pose(.86f, 1f, .85f, .5f, 5f, 1.05f, 0f, 50f, 168, 220, 255, .25f),
-        "expectant" to pose(.97f, 1f, 0f, -.06f, -3f, 1.06f, 0f, 50f, 207, 232, 255, .18f),
-        "startled" to pose(1.2f, 1.12f, 0f, -.22f, 0f, .93f, 0f, 60f, 255, 255, 255, .6f),
-        "confused" to pose(.82f, 1f, .1f, 0f, 0f, 1f, 0f, 50f, 168, 220, 255, .5f),
-        "delighted" to pose(.78f, 1f, 0f, -.05f, 0f, 1.05f, 13f, 50f, 255, 226, 150, .3f),
-        "turn" to pose(.86f, 1f, -1f, 0f, -4f, 1.02f, 0f, 50f, 255, 215, 106, .3f),
-        "alert" to pose(1.14f, 1.09f, 0f, 0f, 0f, 1.03f, -4f, 51f, 255, 81, 71, .1f),
-        "tired" to pose(.34f, 1f, 0f, .28f, 3f, .97f, 0f, 50f, 95, 135, 168, .45f),
+        "idle" to pose(.84f, 1f, 0f, 0f, 0f, 1f, 0f, 41f, 121, 201, 242, 1f),
+        "listening" to pose(1.0f, 1.05f, -.2f, 0f, -2.5f, 1.04f, 0f, 41f, 255, 215, 106, .3f),
+        "thinking" to pose(.66f, 1.05f, .8f, -.6f, 4f, .99f, 0f, 41f, 183, 140, 255, .5f),
+        "speaking" to pose(.92f, 1f, 0f, .04f, 0f, 1.01f, 0f, 41f, 238, 244, 255, .3f),
+        "card" to pose(.86f, 1f, .85f, .5f, 5f, 1.05f, 0f, 41f, 168, 220, 255, .25f),
+        "expectant" to pose(.97f, 1f, 0f, -.06f, -3f, 1.06f, 0f, 41f, 207, 232, 255, .18f),
+        "startled" to pose(1.2f, 1.12f, 0f, -.22f, 0f, .93f, 0f, 49f, 255, 255, 255, .6f),
+        "confused" to pose(.82f, 1f, .1f, 0f, 0f, 1f, 0f, 41f, 168, 220, 255, .5f),
+        "delighted" to pose(.78f, 1f, 0f, -.05f, 0f, 1.05f, 13f, 41f, 255, 226, 150, .3f),
+        "turn" to pose(.86f, 1f, -1f, 0f, -4f, 1.02f, 0f, 41f, 255, 215, 106, .3f),
+        "alert" to pose(1.14f, 1.09f, 0f, 0f, 0f, 1.03f, -4f, 42f, 255, 81, 71, .1f),
+        "tired" to pose(.34f, 1f, 0f, .28f, 3f, .97f, 0f, 41f, 95, 135, 168, .45f),
         // v3.2 additions in the same grammar:
-        "offline" to pose(.7f, 1f, 0f, .18f, 2f, .98f, 0f, 50f, 94, 113, 134, .4f),
-        "shrug" to pose(.6f, 1f, 0f, .26f, -2f, .98f, 0f, 50f, 121, 201, 242, .3f),
-        "lift" to pose(1.0f, 1.04f, 0f, -.08f, 0f, 1.05f, 0f, 52f, 150, 214, 255, .35f),
-        "content" to pose(.88f, 1f, 0f, .02f, 2f, 1.02f, 4f, 50f, 255, 214, 170, .3f),
-        "glancedown" to pose(.8f, 1f, .1f, .8f, 2f, 1f, 0f, 50f, 255, 183, 92, .25f),
+        "offline" to pose(.7f, 1f, 0f, .18f, 2f, .98f, 0f, 41f, 94, 113, 134, .4f),
+        "shrug" to pose(.6f, 1f, 0f, .26f, -2f, .98f, 0f, 41f, 121, 201, 242, .3f),
+        "lift" to pose(1.0f, 1.04f, 0f, -.08f, 0f, 1.05f, 0f, 43f, 150, 214, 255, .35f),
+        "content" to pose(.88f, 1f, 0f, .02f, 2f, 1.02f, 4f, 41f, 255, 214, 170, .3f),
+        "glancedown" to pose(.8f, 1f, .1f, .8f, 2f, 1f, 0f, 41f, 255, 183, 92, .25f),
     )
 
     private class Spring(var x: Float) {
@@ -81,31 +89,30 @@ object FaceEngine {
     private val sTilt = Spring(0f)
     private val sLean = Spring(1f)
     private val sRot = Spring(0f)
-    private val sGap = Spring(50f)
-    // The right eye runs its own, slightly softer springs — the ~15 ms trail
-    // that keeps the pair out of lockstep (spec: near-unison reads as alive).
-    private val sHR = Spring(.84f)
-    private val sGxR = Spring(0f)
-    private val sGyR = Spring(0f)
+    private val sGap = Spring(41f)
+    // Eyelid overlays (RoboEyes default lids, approved by Jon 2026-11-30):
+    // fractions of eye height, eased like every other eye parameter.
+    private val sLidTopL = Spring(0f)
+    private val sLidTopR = Spring(0f)
+    private val sLidBotL = Spring(0f)
+    private val sLidBotR = Spring(0f)
 
     private val col = floatArrayOf(121f, 201f, 242f)
     private var lastFrameAt = 0L
     private var poseName = "idle"
     private var poseSince = 0L
-    private var dipUntil = 0L
 
-    // saccades + asymmetry drift
-    private var mx = 0f
-    private var my = 0f
-    private var nextSac = 0L
-    private var asym = 0f
-    private var nextAsym = 0L
+    // idle gaze wander (RoboEyes default): a new random gaze target every
+    // 1 s + random(0–3 s), chased by the gaze springs; poses and reactions
+    // own the gaze in every other state.
+    private var wanderGx = 0f
+    private var wanderGy = 0f
+    private var nextWanderAt = 0L
 
-    // blink engine
+    // autoblink (RoboEyes default cadence): next blink 1 s + random(0–4 s)
     private var blinkPhase = -1f
     private var blinkNext = 1600L
     private var blinkDepth = 1f
-    private var blinkSpeed = 1f
 
     // speech texture
     private var emph = 0f
@@ -155,13 +162,10 @@ object FaceEngine {
         reactionAt = now
     }
 
-    /** A spoken sentence just started: emphasis pulse + a boundary blink (spec H). */
+    /** A spoken sentence just started: emphasis pulse. (Blinks run on the
+     *  RoboEyes autoblink cadence only — no boundary forcing.) */
     fun onSentenceBoundary() {
         emph = 1f
-        if (blinkPhase < 0) {
-            val now = System.currentTimeMillis()
-            if (blinkNext > now + 200) blinkNext = now + 200
-        }
     }
 
     private fun reactionPose(now: Long): Pair<String, Pose>? {
@@ -207,12 +211,15 @@ object FaceEngine {
         }
     }
 
-    /** Draw parameters in prototype space (640×300 stage): the renderer scales. */
+    /** Draw parameters in prototype space (640×300 stage): the renderer scales.
+     *  Lid fields are fractions of the drawn eye height covered by the
+     *  RoboEyes-style eyelid overlay (0 = no lid showing). */
     data class Frame(
         val colorR: Int, val colorG: Int, val colorB: Int, val alpha: Float,
         val eyeW: Float, val eyeHL: Float, val eyeHR: Float,
         val gap: Float, val oxL: Float, val oxR: Float, val oy: Float,
         val tiltDeg: Float, val lean: Float, val rotDeg: Float,
+        val lidTopL: Float, val lidTopR: Float, val lidBotL: Float, val lidBotR: Float,
     )
 
     fun frame(now: Long): Frame {
@@ -225,71 +232,64 @@ object FaceEngine {
         if (name != poseName) {
             poseName = name
             poseSince = now
-            dipUntil = now + 130 // anticipation beat (Pixar grammar)
         }
         val age = now - poseSince
-
-        if (now > nextSac) {
-            nextSac = now + 240 + Random.nextLong(900)
-            mx = (Random.nextFloat() * 2 - 1) * .16f * s.sac
-            my = (Random.nextFloat() * 2 - 1) * .10f * s.sac
-        }
-        if (now > nextAsym) {
-            nextAsym = now + 2000 + Random.nextLong(3000)
-            asym = (Random.nextFloat() * 2 - 1) * .05f
-        }
 
         var hT = s.h * (1f + sin(t * 1.4).toFloat() * .012f)
         var tiltT = s.tilt
         var leanT = s.lean
-        var gxT = s.gx + mx
-        var gyT = s.gy + my
+        var gxT = s.gx
+        var gyT = s.gy
+        if (name == "idle") {
+            // RoboEyes default idle: wander the full face area, re-aiming
+            // every 1 s + random(0–3 s). Any pose or reaction overrides this.
+            if (now >= nextWanderAt) {
+                nextWanderAt = now + 1000 + Random.nextLong(3000)
+                wanderGx = (Random.nextFloat() * 2 - 1) * 1.0f
+                wanderGy = (Random.nextFloat() * 2 - 1) * 0.8f
+            }
+            gxT = wanderGx
+            gyT = wanderGy
+        }
         if (name == "speaking") {
             hT *= 1f + sin(t * 7.3).toFloat() * .012f + sin(t * 2.1).toFloat() * .014f
             tiltT += sin(t * 1.1).toFloat() * 1.3f
             if (now > nextEmph) {
                 nextEmph = now + 1100 + Random.nextLong(1500)
                 emph = 1f
-                if (Random.nextFloat() < .6f && blinkPhase < 0) blinkPhase = 0f
             }
         }
         emph = maxOf(0f, emph - dt * 5)
         hT *= 1f + emph * .05f
         if (name == "listening") hT *= 1f + maxOf(0f, sin(t * 2.6).toFloat()) * .012f
-        if (name == "confused" && age < 2200) {
-            tiltT = (sin(age / 2200.0 * Math.PI * 2.2) * 7 * (1 - age / 2600.0)).toFloat()
+        if (name == "confused" && age < 2300) {
+            // RoboEyes anim_confused: rapid side-to-side sweep, slight decay
+            gxT = (sin(age / 2300.0 * Math.PI * 6) * 0.85 * (1 - age / 2600.0)).toFloat()
         }
         if (name == "startled" && age < 650) {
             gxT += (Random.nextFloat() * 2 - 1) * .14f * (1 - age / 650f)
             gyT += (Random.nextFloat() * 2 - 1) * .08f * (1 - age / 650f)
         }
         if (name == "delighted" && age < 1500) {
-            leanT *= 1f + abs(sin(age / 1500.0 * Math.PI * 2)).toFloat() * .035f
+            // RoboEyes anim_laugh: rapid small vertical bounce (two hops)
+            gyT -= abs(sin(age / 1500.0 * Math.PI * 4)).toFloat() * 0.30f
         }
         if (name == "tired") {
             val cyc = (age % 3400) / 3400f
             if (cyc > .55f && cyc < .8f) hT = s.h * 1.7f * (1f - abs(cyc - .675f) / .125f * .4f)
         }
         if (now < nodUntil) leanT *= 1.02f
-        if (now < dipUntil) {
-            hT *= .93f
-            leanT *= .99f
-        }
 
-        // blink engine: variable depth/speed, state-aware rates, double blinks
+        // autoblink (RoboEyes default cadence): full-collapse blink; the next
+        // one is scheduled 1 s + random(0–4 s) out. No per-state rates, no
+        // double blinks, no per-eye trail — default means default.
         if (blinkPhase < 0 && now > blinkNext) {
             blinkPhase = 0f
             blinkDepth = .8f + Random.nextFloat() * .2f
-            blinkSpeed = when (name) {
-                "tired" -> .55f
-                "alert" -> 1.6f
-                "offline" -> .7f
-                else -> 1f
-            }
         }
         var bl = 1f
         if (blinkPhase >= 0) {
-            blinkPhase += dt * 7 * blinkSpeed
+            blinkPhase += dt * 7
             val p = blinkPhase
             bl = when {
                 p < .35f -> 1f - (p / .35f) * blinkDepth
@@ -298,32 +298,63 @@ object FaceEngine {
             }
             if (p >= 1f) {
                 blinkPhase = -1f
-                val base = when (name) {
-                    "tired" -> 2600L
-                    "alert" -> 4200L
-                    "expectant" -> 3400L
-                    "offline" -> 2600L
-                    else -> 1500L
-                }
-                blinkNext = now + base + Random.nextLong(2200)
-                if (Random.nextFloat() < .14f) blinkNext = now + 260 // double blink
+                blinkNext = now + 1000 + Random.nextLong(4000)
             }
         }
 
-        sH.step(hT * bl, dt, 90f, 13f)
-        sW.step(s.w, dt, 90f, 13f)
-        sGx.step(gxT, dt, 120f, 14f)
-        sGy.step(gyT, dt, 120f, 14f)
+        // RoboEyes default eyelids, mapped to our poses (fractions of the
+        // drawn eye height): tired = top lids lowered; the happy family
+        // (content/delighted) = bottom lids raised; listening = a whisper of
+        // bottom lid (attentive, distinct from happy); thinking = uneven top
+        // lids, the deeper one on the side the gaze favors — it swaps when
+        // the gaze flips; speaking = a calm breath of bottom lid pulsing
+        // with the voice bob (subtle, per Jon's standing ruling).
+        var lidTopLT = 0f
+        var lidTopRT = 0f
+        var lidBotLT = 0f
+        var lidBotRT = 0f
+        when (name) {
+            "tired" -> { lidTopLT = .45f; lidTopRT = .45f }
+            "content", "delighted" -> { lidBotLT = .35f; lidBotRT = .35f }
+            "listening" -> { lidBotLT = .20f; lidBotRT = .20f }
+            "thinking" -> if (sGx.x >= 0f) {
+                lidTopLT = .15f; lidTopRT = .30f
+            } else {
+                lidTopLT = .30f; lidTopRT = .15f
+            }
+            "speaking" -> {
+                val pulse = .15f + sin(t * 7.3).toFloat() * .03f
+                lidBotLT = pulse; lidBotRT = pulse
+            }
+        }
+
+        // RoboEyes motion model: snappy, near-critically-damped chases for
+        // gaze/size/gap/lids — a short settle, no long spring overshoot. The
+        // startle keeps a loose spring: its recoil is the one called-for
+        // overshoot in the reaction matrix.
+        val (kH, dH) = if (name == "startled") 150f to 11f else 340f to 35f
+        sH.step(hT * bl, dt, kH, dH)
+        sW.step(s.w, dt, 340f, 35f)
+        sGx.step(gxT, dt, 420f, 40f)
+        sGy.step(gyT, dt, 420f, 40f)
         sTilt.step(tiltT, dt, 70f, 11f)
         sLean.step(leanT, dt, 80f, 12f)
         sRot.step(s.rot, dt, 90f, 13f)
-        sGap.step(s.gap, dt, 90f, 13f)
-        sHR.step(hT * bl, dt, 76f, 13f)
-        sGxR.step(gxT, dt, 100f, 14f)
-        sGyR.step(gyT, dt, 100f, 14f)
+        sGap.step(s.gap, dt, 340f, 35f)
+        sLidTopL.step(lidTopLT, dt, 340f, 35f)
+        sLidTopR.step(lidTopRT, dt, 340f, 35f)
+        sLidBotL.step(lidBotLT, dt, 340f, 35f)
+        sLidBotR.step(lidBotRT, dt, 340f, 35f)
 
         for (i in 0..2) col[i] += (s.col[i] - col[i]) * .07f
         val shimmer = .94f + sin(t * 13.7).toFloat() * .02f + sin(t * 3.1).toFloat() * .02f
+
+        // Curiosity (RoboEyes): looking sideways, the OUTER eye — the one
+        // nearer the edge being looked toward — grows taller, up to +20%
+        // at full gaze.
+        val gxNow = sGx.x
+        val boostL = if (gxNow < 0f) 1f + 0.2f * minOf(1f, -gxNow) else 1f
+        val boostR = if (gxNow > 0f) 1f + 0.2f * minOf(1f, gxNow) else 1f
 
         return Frame(
             colorR = col[0].toInt().coerceIn(0, 255),
@@ -331,15 +362,17 @@ object FaceEngine {
             colorB = col[2].toInt().coerceIn(0, 255),
             alpha = shimmer,
             eyeW = 64f * sW.x,
-            eyeHL = maxOf(4f, 118f * sH.x * (1f - asym)),
-            eyeHR = maxOf(4f, 118f * sHR.x * (1f + asym)),
+            eyeHL = maxOf(4f, 118f * sH.x * boostL),
+            eyeHR = maxOf(4f, 118f * sH.x * boostR),
             gap = sGap.x,
-            oxL = sGx.x * 26f - mx * 6f,
-            oxR = sGxR.x * 26f + mx * 6f,
+            oxL = sGx.x * 26f,
+            oxR = sGx.x * 26f,
             oy = sGy.x * 18f + if (sGy.x > 0) sGy.x * 6f else 0f,
             tiltDeg = sTilt.x,
             lean = sLean.x,
             rotDeg = sRot.x,
+            lidTopL = sLidTopL.x, lidTopR = sLidTopR.x,
+            lidBotL = sLidBotL.x, lidBotR = sLidBotR.x,
         )
     }
 }
