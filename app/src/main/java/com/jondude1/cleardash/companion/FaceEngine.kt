@@ -45,24 +45,24 @@ object FaceEngine {
     // Poses verbatim from face-prototype-v5.html (colors: idle blue, listening
     // gold, thinking violet, speaking white — the canonical car swap).
     private val POSES = mapOf(
-        "idle" to pose(.84f, 1f, 0f, 0f, 0f, 1f, 0f, 54f, 121, 201, 242, 1f),
+        "idle" to pose(.84f, 1f, 0f, 0f, 0f, 1f, 0f, 50f, 121, 201, 242, 1f),
         "listening" to pose(1.0f, 1.05f, -.2f, 0f, -2.5f, 1.04f, 0f, 50f, 255, 215, 106, .3f),
-        "thinking" to pose(.66f, 1.05f, .8f, -.6f, 4f, .99f, 0f, 54f, 183, 140, 255, .5f),
-        "speaking" to pose(.92f, 1f, 0f, .04f, 0f, 1.01f, 0f, 54f, 238, 244, 255, .3f),
-        "card" to pose(.86f, 1f, .85f, .5f, 5f, 1.05f, 0f, 54f, 168, 220, 255, .25f),
+        "thinking" to pose(.66f, 1.05f, .8f, -.6f, 4f, .99f, 0f, 50f, 183, 140, 255, .5f),
+        "speaking" to pose(.92f, 1f, 0f, .04f, 0f, 1.01f, 0f, 50f, 238, 244, 255, .3f),
+        "card" to pose(.86f, 1f, .85f, .5f, 5f, 1.05f, 0f, 50f, 168, 220, 255, .25f),
         "expectant" to pose(.97f, 1f, 0f, -.06f, -3f, 1.06f, 0f, 50f, 207, 232, 255, .18f),
         "startled" to pose(1.2f, 1.12f, 0f, -.22f, 0f, .93f, 0f, 60f, 255, 255, 255, .6f),
-        "confused" to pose(.82f, 1f, .1f, 0f, 0f, 1f, 0f, 54f, 168, 220, 255, .5f),
-        "delighted" to pose(.78f, 1f, 0f, -.05f, 0f, 1.05f, 13f, 54f, 255, 226, 150, .3f),
-        "turn" to pose(.86f, 1f, -1f, 0f, -4f, 1.02f, 0f, 54f, 255, 215, 106, .3f),
+        "confused" to pose(.82f, 1f, .1f, 0f, 0f, 1f, 0f, 50f, 168, 220, 255, .5f),
+        "delighted" to pose(.78f, 1f, 0f, -.05f, 0f, 1.05f, 13f, 50f, 255, 226, 150, .3f),
+        "turn" to pose(.86f, 1f, -1f, 0f, -4f, 1.02f, 0f, 50f, 255, 215, 106, .3f),
         "alert" to pose(1.14f, 1.09f, 0f, 0f, 0f, 1.03f, -4f, 51f, 255, 81, 71, .1f),
-        "tired" to pose(.34f, 1f, 0f, .28f, 3f, .97f, 0f, 54f, 95, 135, 168, .45f),
+        "tired" to pose(.34f, 1f, 0f, .28f, 3f, .97f, 0f, 50f, 95, 135, 168, .45f),
         // v3.2 additions in the same grammar:
-        "offline" to pose(.7f, 1f, 0f, .18f, 2f, .98f, 0f, 54f, 94, 113, 134, .4f),
-        "shrug" to pose(.6f, 1f, 0f, .26f, -2f, .98f, 0f, 54f, 121, 201, 242, .3f),
+        "offline" to pose(.7f, 1f, 0f, .18f, 2f, .98f, 0f, 50f, 94, 113, 134, .4f),
+        "shrug" to pose(.6f, 1f, 0f, .26f, -2f, .98f, 0f, 50f, 121, 201, 242, .3f),
         "lift" to pose(1.0f, 1.04f, 0f, -.08f, 0f, 1.05f, 0f, 52f, 150, 214, 255, .35f),
-        "content" to pose(.88f, 1f, 0f, .02f, 2f, 1.02f, 4f, 54f, 255, 214, 170, .3f),
-        "glancedown" to pose(.8f, 1f, .1f, .8f, 2f, 1f, 0f, 54f, 255, 183, 92, .25f),
+        "content" to pose(.88f, 1f, 0f, .02f, 2f, 1.02f, 4f, 50f, 255, 214, 170, .3f),
+        "glancedown" to pose(.8f, 1f, .1f, .8f, 2f, 1f, 0f, 50f, 255, 183, 92, .25f),
     )
 
     private class Spring(var x: Float) {
@@ -81,7 +81,7 @@ object FaceEngine {
     private val sTilt = Spring(0f)
     private val sLean = Spring(1f)
     private val sRot = Spring(0f)
-    private val sGap = Spring(54f)
+    private val sGap = Spring(50f)
     // The right eye runs its own, slightly softer springs — the ~15 ms trail
     // that keeps the pair out of lockstep (spec: near-unison reads as alive).
     private val sHR = Spring(.84f)

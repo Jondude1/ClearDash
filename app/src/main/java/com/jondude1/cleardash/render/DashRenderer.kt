@@ -770,9 +770,9 @@ class DashRenderer {
 
         drawCompanionHeader(c, header, s)
 
-        // The face (spec H), left of center; the speed arc wraps its lower half.
-        // The orbit ring and its satellites are gone — HOME status lives in a
-        // pill under the header now.
+        // The face (spec H), left of center, standing alone — no orbit ring
+        // and no gauge arc around it (Jon's rulings, 2026-11-29/30). HOME
+        // status lives in a pill under the header.
         val cx = a.left + a.width() * 0.27f
         val cy = mid.centerY()
         val orbR = min(mid.height() * 0.335f, a.width() * 0.17f)
@@ -795,22 +795,10 @@ class DashRenderer {
             text.letterSpacing = 0f
         }
 
-        // Soul Red speed arc under the orb — sweep vs the limit when known, else 0–100
+        // No gauge ring around the face (Jon's ruling, 2026-11-30): speed is
+        // carried by the digits + limit chip below; Dash/Gauges keep their arcs.
         val speed = shownSpeed
         val limit = s.speedLimitMph
-        val over = limit != null && speed > limit + 2
-        val frac = if (limit != null && limit > 0) (speed / limit).coerceIn(0f, 1f)
-            else (speed / 100f).coerceIn(0f, 1f)
-        val arcR = orbR * 1.24f
-        r.set(cx - arcR, cy - arcR, cx + arcR, cy + arcR)
-        stroke.shader = null
-        stroke.strokeWidth = 2.4f * u
-        stroke.color = Pal.TRACK
-        c.drawArc(r, 168f, -196f, false, stroke)
-        if (frac > 0.01f) {
-            stroke.color = if (over) Pal.ALARM else Pal.RED
-            c.drawArc(r, 168f, -196f * frac, false, stroke)
-        }
 
         // speed digits below-left of the face + the road-sign limit chip (G-2)
         val shown = if (s.bestSpeed == null) "––" else speed.roundToInt().toString()
