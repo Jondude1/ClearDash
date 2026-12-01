@@ -42,7 +42,9 @@ import kotlin.math.roundToInt
 /**
  * Atlas, the car companion — the controller behind the Companion view.
  *
- * Started by DataService, stopped with it. Owns: the startup greeting (real telemetry,
+ * Started by DataService and by the car session/screen directly (the loop
+ * must survive foreground-service lifecycle failures), stopped with the
+ * service. Owns: the startup greeting (real telemetry,
  * at most once an hour), voice conversations (local car commands first, everything else
  * to Hermes), proactive alert speech (Quiet-for-this-drive suppresses all but safety),
  * and the offline retry loop. The dash itself never depends on any of this.
@@ -145,10 +147,30 @@ object Companion {
         Voice.onUtteranceDone = { id -> onSpoken(id) }
     }
 
-    /** Full start: voice + wake word + watchers. Called from DataService.onCreate. Idempotent. */
+    /**
+     * Full start: voice + wake word + watchers. Idempotent. Called from
+     * DataService.onCreate AND directly from the car session/screen: the
+     * companion's functional loop must not depend solely on the foreground
+     * service surviving platform start restrictions or session destroy
+     * races (2026-11-30 car session: service never ran, companion was dead
+     * for the whole drive while the dash rendered fine). A failed start
+     * never latches: [started] is set only after the body completes, and a
+     * failure leaves it false so the next caller retries.
+     */
     fun start(context: Context) {
         if (started) return
-        started = true
+        try {
+            startInternal(context)
+            started = true
+        } catch (e: Exception) {
+            Log.e(TAG, "Companion start failed; will retry on next start call", e)
+            started = false
+            scope?.cancel()
+            scope = null
+        }
+    }
+
+    private fun startInternal(context: Context) {
         ensureVoice(context)
         // The wake word lives in ClearDash itself: spotter runs for the whole car
         // session (it self-pauses during conversations and without mic permission).

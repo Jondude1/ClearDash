@@ -61,8 +61,20 @@ object DataHub {
 
     val isRunning: Boolean get() = refs > 0
 
+    /**
+     * Hold-counted foreground-service control. Android Auto hosts can create
+     * a new session before destroying the old one during reconnects; the old
+     * session's stop must not kill the service the new session just started
+     * (2026-11-30: exactly that race — or a blocked background FGS start —
+     * left the companion dead for a whole drive). The service stops only
+     * when the last hold is released.
+     */
+    private var serviceHolds = 0
+
     /** Start the foreground service so data keeps flowing with the phone screen off. */
+    @Synchronized
     fun startService(context: Context) {
+        serviceHolds++
         try {
             ContextCompat.startForegroundService(context, Intent(context, DataService::class.java))
         } catch (e: Exception) {
@@ -70,7 +82,10 @@ object DataHub {
         }
     }
 
+    @Synchronized
     fun stopService(context: Context) {
+        serviceHolds = (serviceHolds - 1).coerceAtLeast(0)
+        if (serviceHolds > 0) return
         context.stopService(Intent(context, DataService::class.java))
     }
 

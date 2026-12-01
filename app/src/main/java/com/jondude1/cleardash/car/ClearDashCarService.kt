@@ -33,6 +33,13 @@ class DashSession : Session() {
             override fun onCreate(owner: LifecycleOwner) {
                 DataHub.acquire()
                 DataHub.startService(carContext)
+                // The companion loop must not depend solely on the foreground
+                // service: a background FGS start can be blocked by the
+                // platform, and a stale session's destroy can stop a service
+                // this session started. Start the companion directly too —
+                // it is idempotent, so this is a no-op when the service
+                // already started it.
+                com.jondude1.cleardash.companion.Companion.start(carContext)
             }
 
             override fun onDestroy(owner: LifecycleOwner) {

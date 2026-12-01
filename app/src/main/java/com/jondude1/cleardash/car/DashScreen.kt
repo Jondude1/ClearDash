@@ -86,6 +86,11 @@ class DashScreen(ctx: CarContext) : Screen(ctx), SurfaceCallback, DefaultLifecyc
         running = true
         handler.removeCallbacks(frame)
         handler.post(frame)
+        // Self-healing: the companion screen being visible proves a live car
+        // session, so re-assert the companion loop. Idempotent — a no-op
+        // when it is already running; revives it if a service lifecycle
+        // race stopped it mid-drive.
+        com.jondude1.cleardash.companion.Companion.start(carContext)
     }
 
     override fun onStop(owner: LifecycleOwner) {

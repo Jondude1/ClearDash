@@ -1,6 +1,7 @@
 package com.jondude1.cleardash.companion
 
 import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.sin
 import kotlin.random.Random
 
@@ -79,6 +80,17 @@ object FaceEngine {
             val f = (target - x) * k - v * d
             v += f * dt
             x += v * dt
+            // Belt-and-braces: a non-finite state snaps to the target instead
+            // of poisoning every future frame (NaN is absorbing).
+            if (!x.isFinite() || !v.isFinite()) {
+                x = target
+                v = 0f
+            }
+        }
+
+        fun snap(to: Float) {
+            x = to
+            v = 0f
         }
     }
 
@@ -137,6 +149,55 @@ object FaceEngine {
         alertHeld = false
         expectantHeld = false
         tiredHeld = false
+        resetState()
+    }
+
+    /**
+     * Hard-reset every piece of animated state to the calm idle pose, so the
+     * first visible frame of a drive (or the frame after a corruption) is
+     * already the resting face — zero startup transient.
+     */
+    private fun resetState() {
+        sH.snap(.84f)
+        sW.snap(1f)
+        sGx.snap(0f)
+        sGy.snap(0f)
+        sTilt.snap(0f)
+        sLean.snap(1f)
+        sRot.snap(0f)
+        sGap.snap(41f)
+        sLidTopL.snap(0f)
+        sLidTopR.snap(0f)
+        sLidBotL.snap(0f)
+        sLidBotR.snap(0f)
+        col[0] = 121f
+        col[1] = 201f
+        col[2] = 242f
+        poseName = "idle"
+        poseSince = System.currentTimeMillis()
+        wanderGx = 0f
+        wanderGy = 0f
+        nextWanderAt = 0L
+        blinkPhase = -1f
+        blinkNext = System.currentTimeMillis() + 1600
+        emph = 0f
+        reaction = null
+        nodUntil = 0L
+    }
+
+    /**
+     * Self-healing watchdog check: true when any animated value is NaN/Inf or
+     * wildly outside anything a pose could produce. Such a state can never
+     * recover by itself (a NaN spring stays NaN forever), so [frame] answers
+     * it with [resetState] on the spot.
+     */
+    private fun stateCorrupt(): Boolean {
+        fun bad(s: Spring) =
+            !s.x.isFinite() || !s.v.isFinite() || abs(s.x) > 1000f || abs(s.v) > 100_000f
+        return bad(sH) || bad(sW) || bad(sGx) || bad(sGy) || bad(sTilt) ||
+            bad(sLean) || bad(sRot) || bad(sGap) || bad(sLidTopL) ||
+            bad(sLidTopR) || bad(sLidBotL) || bad(sLidBotR) ||
+            col.any { !it.isFinite() }
     }
 
     private fun cooldownMs(kind: Reaction): Long = when (kind) {
@@ -224,9 +285,29 @@ object FaceEngine {
 
     fun frame(now: Long): Frame {
         val dt = if (lastFrameAt == 0L) 0.016f
-            else ((now - lastFrameAt) / 1000f).coerceIn(0.001f, 0.05f)
+            else ((now - lastFrameAt) / 1000f).coerceIn(0f, 0.05f)
         lastFrameAt = now
         val t = now / 1000.0
+
+        // Self-healing watchdog: if any animated value has gone non-finite or
+        // absurd (an integration accident can do that — see below), snap back
+        // to the calm idle face THIS frame. A corrupted state left alone
+        // stays corrupted for the whole session.
+        if (stateCorrupt()) resetState()
+
+        // The springs are integrated in substeps of at most 1/240 s. This is
+        // load-bearing, not decorative: semi-implicit Euler on the stiffest
+        // springs (gaze k=420/d=40) goes numerically unstable — oscillating
+        // with exponentially growing amplitude, through ±Inf to NaN — at
+        // step sizes above ~41 ms, and the car render loop runs at a 40 ms
+        // post delay PLUS draw time, i.e. routinely 42–55 ms frames. The old
+        // single-step integration at a 50 ms dt clamp sat squarely in that
+        // divergent band: at startup in the car the gaze/height springs blew
+        // up within seconds and, NaN being absorbing, the face never
+        // recovered. Substepping keeps the identical spring feel with a wide
+        // stability margin at any frame rate.
+        val subSteps = maxOf(1, ceil(dt / (1f / 240f)).toInt())
+        val h = dt / subSteps
 
         val (name, s) = reactionPose(now) ?: basePose()
         if (name != poseName) {
@@ -333,26 +414,37 @@ object FaceEngine {
         // startle keeps a loose spring: its recoil is the one called-for
         // overshoot in the reaction matrix.
         val (kH, dH) = if (name == "startled") 150f to 11f else 340f to 35f
-        sH.step(hT * bl, dt, kH, dH)
-        sW.step(s.w, dt, 340f, 35f)
-        sGx.step(gxT, dt, 420f, 40f)
-        sGy.step(gyT, dt, 420f, 40f)
-        sTilt.step(tiltT, dt, 70f, 11f)
-        sLean.step(leanT, dt, 80f, 12f)
-        sRot.step(s.rot, dt, 90f, 13f)
-        sGap.step(s.gap, dt, 340f, 35f)
-        sLidTopL.step(lidTopLT, dt, 340f, 35f)
-        sLidTopR.step(lidTopRT, dt, 340f, 35f)
-        sLidBotL.step(lidBotLT, dt, 340f, 35f)
-        sLidBotR.step(lidBotRT, dt, 340f, 35f)
+        repeat(subSteps) {
+            sH.step(hT * bl, h, kH, dH)
+            sW.step(s.w, h, 340f, 35f)
+            sGx.step(gxT, h, 420f, 40f)
+            sGy.step(gyT, h, 420f, 40f)
+            sTilt.step(tiltT, h, 70f, 11f)
+            sLean.step(leanT, h, 80f, 12f)
+            sRot.step(s.rot, h, 90f, 13f)
+            sGap.step(s.gap, h, 340f, 35f)
+            sLidTopL.step(lidTopLT, h, 340f, 35f)
+            sLidTopR.step(lidTopRT, h, 340f, 35f)
+            sLidBotL.step(lidBotLT, h, 340f, 35f)
+            sLidBotR.step(lidBotRT, h, 340f, 35f)
+        }
 
         for (i in 0..2) col[i] += (s.col[i] - col[i]) * .07f
         val shimmer = .94f + sin(t * 13.7).toFloat() * .02f + sin(t * 3.1).toFloat() * .02f
 
+        // Output clamps: whatever the springs hold, the renderer only ever
+        // receives values inside the face's sane physical range (positions
+        // within the face box, heights a small multiple of the base bar at
+        // most, lids 0–60%). A finite-but-wrong state degrades to a slightly
+        // odd face for one frame, never to eyes off the screen.
+        fun Float.sane(lo: Float, hi: Float, fallback: Float) =
+            if (isFinite()) coerceIn(lo, hi) else fallback
+
         // Curiosity (RoboEyes): looking sideways, the OUTER eye — the one
         // nearer the edge being looked toward — grows taller, up to +20%
         // at full gaze.
-        val gxNow = sGx.x
+        val gxNow = sGx.x.sane(-1.5f, 1.5f, 0f)
+        val gyNow = sGy.x.sane(-1.2f, 1.2f, 0f)
         val boostL = if (gxNow < 0f) 1f + 0.2f * minOf(1f, -gxNow) else 1f
         val boostR = if (gxNow > 0f) 1f + 0.2f * minOf(1f, gxNow) else 1f
 
@@ -361,18 +453,20 @@ object FaceEngine {
             colorG = col[1].toInt().coerceIn(0, 255),
             colorB = col[2].toInt().coerceIn(0, 255),
             alpha = shimmer,
-            eyeW = 64f * sW.x,
-            eyeHL = maxOf(4f, 118f * sH.x * boostL),
-            eyeHR = maxOf(4f, 118f * sH.x * boostR),
-            gap = sGap.x,
-            oxL = sGx.x * 26f,
-            oxR = sGx.x * 26f,
-            oy = sGy.x * 18f + if (sGy.x > 0) sGy.x * 6f else 0f,
-            tiltDeg = sTilt.x,
-            lean = sLean.x,
-            rotDeg = sRot.x,
-            lidTopL = sLidTopL.x, lidTopR = sLidTopR.x,
-            lidBotL = sLidBotL.x, lidBotR = sLidBotR.x,
+            eyeW = 64f * sW.x.sane(0.6f, 1.4f, 1f),
+            eyeHL = (118f * sH.x * boostL).sane(4f, 175f, 99f),
+            eyeHR = (118f * sH.x * boostR).sane(4f, 175f, 99f),
+            gap = sGap.x.sane(24f, 70f, 41f),
+            oxL = gxNow * 26f,
+            oxR = gxNow * 26f,
+            oy = gyNow * 18f + if (gyNow > 0) gyNow * 6f else 0f,
+            tiltDeg = sTilt.x.sane(-25f, 25f, 0f),
+            lean = sLean.x.sane(0.8f, 1.25f, 1f),
+            rotDeg = sRot.x.sane(-35f, 35f, 0f),
+            lidTopL = sLidTopL.x.sane(0f, 0.6f, 0f),
+            lidTopR = sLidTopR.x.sane(0f, 0.6f, 0f),
+            lidBotL = sLidBotL.x.sane(0f, 0.6f, 0f),
+            lidBotR = sLidBotR.x.sane(0f, 0.6f, 0f),
         )
     }
 }
