@@ -271,4 +271,42 @@ object Prefs {
     var codeExplanationsJson: String
         get() = sp.getString("codes_explain", "{}") ?: "{}"
         set(v) = edit { putString("codes_explain", v) }
+
+    // ───────────────────────── v4.0 — the car Ghost ─────────────────────────
+
+    /** Snap controls (Desk Ghost vocabulary on the car mic): one snap shushes,
+     *  two snaps start listening. Default ON; Setup can turn them off. */
+    var snapsEnabled: Boolean
+        get() = sp.getBoolean("snaps_enabled", true)
+        set(v) = edit { putBoolean("snaps_enabled", v) }
+
+    /** Post-conversation summaries waiting for Hermes delivery (JSON array —
+     *  see companion/ConversationSummaries). Same offline-queue discipline
+     *  as pendingCaptures: they wait, they retry, they are never lost. */
+    var pendingSummariesJson: String
+        get() = sp.getString("pending_summaries", "[]") ?: "[]"
+        set(v) = edit { putString("pending_summaries", v) }
+    var summariesDelivered: Int
+        get() = sp.getInt("summaries_delivered", 0)
+        set(v) = edit { putInt("summaries_delivered", v) }
+
+    /** The most recent conversation summary's text — the callback material
+     *  for Atlas's proactive conversation openers ("earlier you were
+     *  saying…"), kept across drives until a newer summary replaces it. */
+    var lastSummaryText: String
+        get() = sp.getString("last_summary_text", "") ?: ""
+        set(v) = edit { putString("last_summary_text", v) }
+
+    /**
+     * KNOWN CODES = BASELINE (Jon, 2026-12-02): codes this car carries
+     * persistently (P0043 + friends) become baseline noise once they've been
+     * seen through a completed trip — recorded in MedChart/Setup, zero
+     * salience: never surfaced (not even if urgent-family), never in the
+     * brain's context, no face reaction. A code joins the baseline at trip
+     * end; a code NOT in the baseline that's in an urgent family is the one
+     * elevator out of the OBD silence rule.
+     */
+    var baselineCodes: Set<String>
+        get() = sp.getStringSet("codes_baseline", emptySet())?.toSet() ?: emptySet()
+        set(v) = edit { putStringSet("codes_baseline", v) }
 }

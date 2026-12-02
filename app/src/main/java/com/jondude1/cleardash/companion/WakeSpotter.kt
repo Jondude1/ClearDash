@@ -289,11 +289,31 @@ object MicArbiter {
         spotterReleasedAt = System.currentTimeMillis()
     }
 
-    /** Blocks until the spotter has been off the mic for ~150 ms (waits at most ~2 s). */
+    // v4: the snap detector is a third mic client on the same discipline —
+    // its record gets the same acquire/release stamps, and the ASR settle
+    // wait below covers it too.
+    @Volatile var snapHolding: Boolean = false
+        private set
+    @Volatile private var snapReleasedAt: Long = 0L
+
+    fun snapAcquired() {
+        snapHolding = true
+    }
+
+    fun snapReleased() {
+        snapHolding = false
+        snapReleasedAt = System.currentTimeMillis()
+    }
+
+    /** Blocks until every other mic client has been off the mic for ~150 ms
+     *  (waits at most ~2 s). */
     fun awaitSpotterSettled() {
         val deadline = System.currentTimeMillis() + 2_000
         while (System.currentTimeMillis() < deadline) {
-            if (!spotterHolding && System.currentTimeMillis() - spotterReleasedAt >= 150) return
+            val now = System.currentTimeMillis()
+            if (!spotterHolding && now - spotterReleasedAt >= 150 &&
+                !snapHolding && now - snapReleasedAt >= 150
+            ) return
             try {
                 Thread.sleep(25)
             } catch (_: InterruptedException) {

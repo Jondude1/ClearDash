@@ -35,8 +35,23 @@ object FaceEngine {
         NOD,           // acknowledging nod-blink when Jon answers
         ACCEL_LIFT,    // strong acceleration: brief eager lift
         CONTENT,       // after a debrief or a "thanks": soft warm settle
-        GLANCE_DOWN,   // warning: glance toward the pill strip below
+        GLANCE_DOWN,   // warning: glance down toward the cluster below
+        // ── v4: the immersive face + quirks layer ──
+        GLANCE_SPEED,  // rapid Δspeed / limit crossing: glance down-left at the speed cluster
+        GLANCE_UP,     // weather render updated: glance up at the above-eyes zone
+        CURIOUS,       // a silent data read completed (OBD at start): brief curious look
+        ALERT_FLASH,   // tire event: one wide-alert beat (held alert is separate)
+        WINCE,         // rough-road hit: quick squint flinch, smaller than a startle
+        STRETCH,       // drive start: one eye-widen stretch, once per drive
+        SHIVER,        // cold engine at start: tiny high-frequency shiver
+        REFUEL_BOUNCE, // fuel jumped while parked: small happy bounce
+        PRIDE,         // smooth-drive debrief: content + a little lift
+        SIGH,          // idle micro-behavior: a slow eye "sigh" (engine-scheduled)
     }
+
+    /** Live weather as a face mood (Desk Ghost pattern: sunny content,
+     *  rain droop, storm wide). Set by Companion from the stage weather. */
+    enum class WeatherMood { NONE, SUNNY, CLOUDY, RAIN, STORM, SNOW }
 
     private data class Pose(
         val h: Float, val w: Float, val gx: Float, val gy: Float,
@@ -72,6 +87,15 @@ object FaceEngine {
         "lift" to pose(1.0f, 1.04f, 0f, -.08f, 0f, 1.05f, 0f, 43f, 150, 214, 255, .35f),
         "content" to pose(.88f, 1f, 0f, .02f, 2f, 1.02f, 4f, 41f, 255, 214, 170, .3f),
         "glancedown" to pose(.8f, 1f, .1f, .8f, 2f, 1f, 0f, 41f, 255, 183, 92, .25f),
+        // v4 immersive + quirks poses, same grammar:
+        "glancespeed" to pose(.84f, 1f, -.85f, .75f, -3f, 1f, 0f, 41f, 168, 220, 255, .25f),
+        "glanceup" to pose(.9f, 1f, 0f, -.85f, 0f, 1.01f, 0f, 41f, 168, 220, 255, .25f),
+        "curious" to pose(.92f, 1f, .55f, -.15f, 4f, 1.03f, 0f, 41f, 168, 220, 255, .3f),
+        "wince" to pose(.5f, 1.07f, 0f, .1f, 0f, .98f, 0f, 41f, 200, 225, 255, .15f),
+        "stretch" to pose(1.14f, 1.08f, 0f, -.1f, 0f, 1.03f, 0f, 45f, 150, 214, 255, .2f),
+        "bounce" to pose(.95f, 1f, 0f, -.04f, 0f, 1.05f, 0f, 41f, 255, 226, 150, .3f),
+        "pride" to pose(.9f, 1f, 0f, 0f, 2f, 1.05f, 6f, 41f, 255, 214, 170, .25f),
+        "sigh" to pose(.6f, 1f, 0f, .3f, 1f, .99f, 0f, 41f, 110, 185, 225, .2f),
     )
 
     private class Spring(var x: Float) {
@@ -142,13 +166,56 @@ object FaceEngine {
     @Volatile var expectantHeld: Boolean = false
     @Volatile var tiredHeld: Boolean = false
 
+    // ── v4 held data inputs, refreshed by Companion's slow tick ──
+    @Volatile var weatherMood: WeatherMood = WeatherMood.NONE
+    /** Cold engine (coolant still low): groggy — the tired grammar, shallower. */
+    @Volatile var groggyHeld: Boolean = false
+    /** Fuel at/below the low line: a slight droop rides the idle pose. */
+    @Volatile var lowFuelHeld: Boolean = false
+    /** Steady cruise: a whisper of content (bottom lids) on idle. */
+    @Volatile var cruiseContentHeld: Boolean = false
+    /** Sustained high speed: a soft squint on idle. */
+    @Volatile var highSpeedHeld: Boolean = false
+    /** Nav maneuver very near: −1 gaze left, +1 gaze right, 0 none (focused). */
+    @Volatile var navFocusDir: Int = 0
+
+    // Body-feel (v4): the face leans with the car. pitch + = accelerating
+    // (lean in, gaze lifts a touch), − = braking (dip); roll = cornering sway.
+    // Companion sets the targets; the engine smooths toward them per frame.
+    @Volatile private var feelPitchT = 0f
+    @Volatile private var feelRollT = 0f
+    private var feelPitch = 0f
+    private var feelRoll = 0f
+
+    fun setBodyFeel(pitch: Float, roll: Float) {
+        feelPitchT = pitch.coerceIn(-1f, 1f)
+        feelRollT = roll.coerceIn(-1f, 1f)
+    }
+
+    private var stretchUsedThisDrive = false
+    private var nextSighAt = 0L
+    private var doubleBlinkArmed = false
+
     fun resetDrive() {
         lastReactionAt.clear()
         shrugUsedThisDrive = false
+        stretchUsedThisDrive = false
         reaction = null
         alertHeld = false
         expectantHeld = false
         tiredHeld = false
+        weatherMood = WeatherMood.NONE
+        groggyHeld = false
+        lowFuelHeld = false
+        cruiseContentHeld = false
+        highSpeedHeld = false
+        navFocusDir = 0
+        feelPitchT = 0f
+        feelRollT = 0f
+        feelPitch = 0f
+        feelRoll = 0f
+        nextSighAt = 0L
+        doubleBlinkArmed = false
         resetState()
     }
 
@@ -203,16 +270,25 @@ object FaceEngine {
     private fun cooldownMs(kind: Reaction): Long = when (kind) {
         Reaction.STARTLE -> 8_000L
         Reaction.SHRUG -> Long.MAX_VALUE / 2 // once per drive, handled by flag too
+        Reaction.STRETCH -> Long.MAX_VALUE / 2 // once per drive, handled by flag too
+        Reaction.GLANCE_SPEED -> 6_000L
+        Reaction.WINCE -> 6_000L
+        Reaction.ALERT_FLASH -> 8_000L
+        Reaction.GLANCE_UP -> 10_000L
+        Reaction.SHIVER -> 60_000L
+        Reaction.PRIDE -> 60_000L
         else -> 20_000L
     }
 
     fun react(kind: Reaction) {
         val now = System.currentTimeMillis()
         if (kind == Reaction.SHRUG && shrugUsedThisDrive) return
+        if (kind == Reaction.STRETCH && stretchUsedThisDrive) return
         val last = lastReactionAt[kind] ?: 0L
         if (now - last < cooldownMs(kind)) return
         lastReactionAt[kind] = now
         if (kind == Reaction.SHRUG) shrugUsedThisDrive = true
+        if (kind == Reaction.STRETCH) stretchUsedThisDrive = true
         if (kind == Reaction.NOD) {
             // a nod is a blink + a tiny lean pulse, not a pose
             nodUntil = now + 450
@@ -243,6 +319,16 @@ object FaceEngine {
             Reaction.ACCEL_LIFT -> "lift" to 850L
             Reaction.CONTENT -> "content" to 2_200L
             Reaction.GLANCE_DOWN -> "glancedown" to 850L
+            Reaction.GLANCE_SPEED -> "glancespeed" to 850L
+            Reaction.GLANCE_UP -> "glanceup" to 900L
+            Reaction.CURIOUS -> "curious" to 950L
+            Reaction.ALERT_FLASH -> "alert" to 900L
+            Reaction.WINCE -> "wince" to 550L
+            Reaction.STRETCH -> "stretch" to 1_400L
+            Reaction.SHIVER -> "idle" to 900L // geometry stays idle; frame() adds the shiver
+            Reaction.REFUEL_BOUNCE -> "bounce" to 1_300L
+            Reaction.PRIDE -> "pride" to 2_400L
+            Reaction.SIGH -> "sigh" to 1_100L
             Reaction.NOD -> return null
         }
         if (age > dur) {
@@ -267,6 +353,12 @@ object FaceEngine {
             OrbState.IDLE -> when {
                 expectantHeld -> "expectant" to POSES.getValue("expectant")
                 tiredHeld -> "tired" to POSES.getValue("tired")
+                // v4: a maneuver is very near — the gaze commits to its side
+                // (the "turn" pose, mirrored for right) and stays focused.
+                navFocusDir < 0 -> "turn" to POSES.getValue("turn")
+                navFocusDir > 0 -> "turn" to POSES.getValue("turn").let {
+                    it.copy(gx = -it.gx, tilt = -it.tilt)
+                }
                 else -> "idle" to POSES.getValue("idle")
             }
         }
@@ -317,6 +409,7 @@ object FaceEngine {
         val age = now - poseSince
 
         var hT = s.h * (1f + sin(t * 1.4).toFloat() * .012f)
+        var wT = s.w
         var tiltT = s.tilt
         var leanT = s.lean
         var gxT = s.gx
@@ -331,6 +424,54 @@ object FaceEngine {
             }
             gxT = wanderGx
             gyT = wanderGy
+
+            // ── v4: the idle face is fed by live data (subtle, always) ──
+            // Weather mood (Desk Ghost grammar): rain droops, storm widens.
+            when (weatherMood) {
+                WeatherMood.RAIN -> { hT *= .84f; gyT += .22f }
+                WeatherMood.STORM -> { hT *= 1.08f; wT *= 1.07f }
+                else -> {}
+            }
+            // Cold engine: groggy — the tired struggle cycle at half depth.
+            if (groggyHeld) {
+                hT *= .74f
+                val cyc = (now % 3400) / 3400f
+                if (cyc > .55f && cyc < .8f) hT *= 1f + (1f - abs(cyc - .675f) / .125f) * .18f
+                gyT += .16f
+            }
+            if (lowFuelHeld) { hT *= .88f; gyT += .10f } // low-fuel droop
+            if (highSpeedHeld) hT *= .93f // soft squint at sustained speed
+
+            // Idle micro-behavior: a rare, slow eye "sigh" (quirks layer) —
+            // self-scheduled, ~45–95 s apart, idle only.
+            if (reaction == null && now >= nextSighAt) {
+                if (nextSighAt == 0L) {
+                    nextSighAt = now + 30_000 + Random.nextLong(40_000)
+                } else {
+                    nextSighAt = now + 45_000 + Random.nextLong(50_000)
+                    reaction = Reaction.SIGH
+                    reactionAt = now
+                    return frame(now) // re-enter so the sigh pose applies this frame
+                }
+            }
+        }
+        // Body-feel: smoothed lean/sway from the car's own motion, applied
+        // under every pose (scaled down so reactions still read clearly).
+        feelPitch += (feelPitchT - feelPitch) * minOf(1f, dt * 3f)
+        feelRoll += (feelRollT - feelRoll) * minOf(1f, dt * 3f)
+        leanT *= 1f + feelPitch * .035f
+        gyT += feelPitch * .05f
+        tiltT += feelRoll * 2.2f
+        // Cold-start shiver: a tiny high-frequency tremor over the idle pose.
+        val reactionAge = if (reaction != null) now - reactionAt else Long.MAX_VALUE
+        if (name == "idle" && reaction == Reaction.SHIVER && reactionAge < 900) {
+            val decay = 1f - reactionAge / 900f
+            gxT += sin(t * 150.0).toFloat() * .045f * decay
+            gyT += sin(t * 171.0).toFloat() * .03f * decay
+        }
+        if (name == "bounce" && age < 1200) {
+            // refuel bounce: two small hops, gentler than the laugh
+            gyT -= abs(sin(age / 1200.0 * Math.PI * 4)).toFloat() * 0.18f
         }
         if (name == "speaking") {
             hT *= 1f + sin(t * 7.3).toFloat() * .012f + sin(t * 2.1).toFloat() * .014f
@@ -367,6 +508,9 @@ object FaceEngine {
         if (blinkPhase < 0 && now > blinkNext) {
             blinkPhase = 0f
             blinkDepth = .8f + Random.nextFloat() * .2f
+            // Quirks layer (Jon, 2026-12-02 — supersedes the strict-default
+            // blink): in idle, ~1 blink in 9 is a double blink. Rare, small.
+            if (name == "idle" && Random.nextFloat() < 0.11f) doubleBlinkArmed = true
         }
         var bl = 1f
         if (blinkPhase >= 0) {
@@ -379,7 +523,12 @@ object FaceEngine {
             }
             if (p >= 1f) {
                 blinkPhase = -1f
-                blinkNext = now + 1000 + Random.nextLong(4000)
+                blinkNext = if (doubleBlinkArmed) {
+                    doubleBlinkArmed = false
+                    now + 260 // the second half of a double blink
+                } else {
+                    now + 1000 + Random.nextLong(4000)
+                }
             }
         }
 
@@ -396,7 +545,13 @@ object FaceEngine {
         var lidBotRT = 0f
         when (name) {
             "tired" -> { lidTopLT = .45f; lidTopRT = .45f }
-            "content", "delighted" -> { lidBotLT = .35f; lidBotRT = .35f }
+            "content", "delighted", "pride", "bounce" -> { lidBotLT = .35f; lidBotRT = .35f }
+            "idle" -> when {
+                // v4 attunement: sunny weather or a steady cruise reads as
+                // a whisper of content on the idle face — bottom lids only.
+                weatherMood == WeatherMood.SUNNY -> { lidBotLT = .28f; lidBotRT = .28f }
+                cruiseContentHeld -> { lidBotLT = .18f; lidBotRT = .18f }
+            }
             "listening" -> { lidBotLT = .20f; lidBotRT = .20f }
             "thinking" -> if (sGx.x >= 0f) {
                 lidTopLT = .15f; lidTopRT = .30f
@@ -416,7 +571,7 @@ object FaceEngine {
         val (kH, dH) = if (name == "startled") 150f to 11f else 340f to 35f
         repeat(subSteps) {
             sH.step(hT * bl, h, kH, dH)
-            sW.step(s.w, h, 340f, 35f)
+            sW.step(wT, h, 340f, 35f)
             sGx.step(gxT, h, 420f, 40f)
             sGy.step(gyT, h, 420f, 40f)
             sTilt.step(tiltT, h, 70f, 11f)

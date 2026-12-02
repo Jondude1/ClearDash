@@ -6,7 +6,7 @@ import kotlinx.coroutines.flow.StateFlow
 /** What the orb is doing right now. Colors/behaviour per state live in the OrbRenderer. */
 enum class OrbState { IDLE, LISTENING, THINKING, SPEAKING, OFFLINE }
 
-enum class CardKind { INFO, ALERT, GREETING }
+enum class CardKind { INFO, ALERT, GREETING, WEATHER, NAV }
 
 /** One announcement card for the Companion view's right column. */
 data class CompCard(
@@ -17,7 +17,16 @@ data class CompCard(
     /** Sticky cards (safety alerts) stay until replaced; others age out in the renderer. */
     val sticky: Boolean = false,
     val at: Long = System.currentTimeMillis(),
-)
+    /** v4: ghost-card body lines under the headline (Desk LinesCard grammar:
+     *  headline is the lead, these are the body). */
+    val lines: List<String> = emptyList(),
+    /** v4: key–value rows for ask-cards (gauges, tires, everything) — the
+     *  Desk RowsCard shape: requested detail beside the face, not a page. */
+    val rows: List<Pair<String, String>> = emptyList(),
+) {
+    /** Ghost reading-hold: how long this card stays before it ages out. */
+    val holdMs: Long get() = CarCards.holdMsFor(this)
+}
 
 /**
  * Live companion state, read directly by the car renderer every frame and observed
@@ -64,6 +73,30 @@ object CompanionState {
     @Volatile var roadTripMode: Boolean = false
     /** When this drive (service run) began — long-drive face/drowsiness cues. */
     @Volatile var driveStartedAt: Long = System.currentTimeMillis()
+
+    // ── v4.0 — the car Ghost ──
+    /** Stage weather furniture (top-right): current conditions at the GPS
+     *  position, from CarWeather (Open-Meteo direct, Hermes fallback).
+     *  All null/blank until the first successful fetch — honest blank. */
+    @Volatile var weatherTempF: Int? = null
+    @Volatile var weatherGlyph: String = ""   // SUNNY/CLOUDY/RAIN/STORM/SNOW
+    @Volatile var weatherCondition: String = ""
+    @Volatile var weatherHighF: Int? = null
+    @Volatile var weatherLowF: Int? = null
+    @Volatile var weatherPrecipPct: Int? = null
+    @Volatile var weatherWindMph: Int? = null
+    @Volatile var weatherAt: Long = 0L
+
+    /** Snap-control diagnostics: accepted snaps this drive, raw transient
+     *  candidates the detector rejected, and the last snap event in words —
+     *  the false-positive evidence channel, like the wake counters. */
+    @Volatile var snapsThisDrive: Int = 0
+    @Volatile var snapCandidatesThisDrive: Int = 0
+    @Volatile var lastSnapNote: String = ""
+
+    /** Conversation duck state (DUCK, DON'T PAUSE): off / held / delayed /
+     *  denied / lost — shown in Setup Voice diagnostics. */
+    @Volatile var audioDuck: String = "off"
 
     private val _version = MutableStateFlow(0)
     /** Bumped on every visible change so Compose screens can re-read the volatiles. */

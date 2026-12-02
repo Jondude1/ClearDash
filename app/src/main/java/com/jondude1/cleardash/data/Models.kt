@@ -12,6 +12,9 @@ data class NavInfo(
     val eta: String,
     val icon: Bitmap?,
     val updatedAt: Long,
+    /** Package of the nav app that posted this guidance (Maps or Waze) —
+     *  v4 uses it to hand new routes to the app Jon actually uses. */
+    val source: String = "",
 )
 
 data class TireReading(

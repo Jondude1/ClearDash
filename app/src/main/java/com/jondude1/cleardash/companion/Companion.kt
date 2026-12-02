@@ -2,7 +2,12 @@ package com.jondude1.cleardash.companion
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -116,10 +121,153 @@ object Companion {
     private var lastDigestAt = 0L
     @Volatile private var digestInFlight = false
 
+    // ── v4 conversation summaries — reset in start() ──
+    /** Conversation lines not yet summarized ("Jon: …" / "Atlas: …"),
+     *  the raw material for post-conversation summaries to Hermes. */
+    private val unflushedTalk = ArrayDeque<String>()
+    @Volatile private var summaryInFlight = false
+    @Volatile private var summariesInFlight = false
+    private var lastSummaryTryAt = 0L
+    /** When the last real conversation closed — the follow-up chatter mode
+     *  only picks up a thread while it's still warm. */
+    @Volatile private var lastConversationEndAt = 0L
+    /** Rotates the proactive-conversation modes (opener / fact / callback /
+     *  follow-up) so one drive doesn't harp on a single register. */
+    private var chatterModeIdx = 0
+
+    // ── v4 DUCK, DON'T PAUSE — conversation-session audio focus ──
+    // During a conversation JON initiated (wake word or two snaps) the app
+    // holds AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK for the WHOLE session:
+    // AA media (Spotify / Audible / Audiobookshelf) lowers to a soft
+    // background level and KEEPS PLAYING under Atlas's speech AND the
+    // listening phases. Focus is released exactly when the conversation
+    // closes (endConversation / stop). A snap-shush of one utterance does
+    // NOT end the session, so it does NOT release the duck. Proactive
+    // speech never requests focus — its media gate is unchanged.
+    private var duckRequest: AudioFocusRequest? = null
+    @Volatile private var duckHeld = false
+    private val duckListener = AudioManager.OnAudioFocusChangeListener { change ->
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
+                duckHeld = false
+                CompanionState.audioDuck = "lost"
+                CompanionState.bump()
+                Log.i(TAG, "Conversation duck focus lost ($change)")
+            }
+            AudioManager.AUDIOFOCUS_GAIN -> {
+                duckHeld = true
+                CompanionState.audioDuck = "held"
+                CompanionState.bump()
+                Log.i(TAG, "Conversation duck focus gained")
+            }
+        }
+    }
+
+    private fun acquireConversationDuck() {
+        if (duckHeld) return
+        val ctx = appCtx ?: return
+        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build()
+        val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+            .setAudioAttributes(attrs)
+            .setAcceptsDelayedFocusGain(false)
+            .setWillPauseWhenDucked(false)
+            .setOnAudioFocusChangeListener(duckListener)
+            .build()
+        duckRequest = req
+        when (am.requestAudioFocus(req)) {
+            AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
+                duckHeld = true
+                CompanionState.audioDuck = "held"
+                Log.i(TAG, "Conversation duck focus held — media ducks, keeps playing")
+            }
+            AudioManager.AUDIOFOCUS_REQUEST_DELAYED -> {
+                CompanionState.audioDuck = "delayed"
+                Log.i(TAG, "Conversation duck focus delayed")
+            }
+            else -> {
+                // Focus denied (e.g. an active call holds it): the
+                // conversation proceeds unducked — nothing breaks.
+                CompanionState.audioDuck = "denied"
+                Log.w(TAG, "Conversation duck focus DENIED — proceeding unducked")
+            }
+        }
+        CompanionState.bump()
+    }
+
+    /** Bumped on every standalone utterance; a pending duck release only
+     *  fires if no newer utterance has taken the duck over. */
+    @Volatile private var duckUtteranceSeq = 0
+
+    /** Proactive/standalone speech ducks too (Jon's correction, 2026-12-02):
+     *  whenever Atlas speaks — invited or not — the media ducks softly. */
+    private fun duckForStandaloneUtterance() {
+        duckUtteranceSeq++
+        acquireConversationDuck()
+    }
+
+    private fun scheduleUtteranceDuckRelease() {
+        val token = duckUtteranceSeq
+        mainHandler.postDelayed({
+            if (duckUtteranceSeq == token && !conversationActive) releaseConversationDuck()
+        }, 700)
+    }
+
+    private fun releaseConversationDuck() {
+        val req = duckRequest
+        duckRequest = null
+        duckHeld = false
+        if (req != null) {
+            val am = appCtx?.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            if (am != null) runCatching { am.abandonAudioFocusRequest(req) }
+        }
+        if (CompanionState.audioDuck != "off") {
+            CompanionState.audioDuck = "off"
+            CompanionState.bump()
+        }
+    }
+
+    // ── v4 per-drive state — reset in start() ──
+    private var obdCuriousDone = false
+    private var prevFuelPct: Int? = null
+    private var prevSpeedForFace = 0f
+    private var prevLimitCrossSpeed = 0f
+    private var steadyCruiseSince = 0L
+    private var highSpeedSince = 0L
+    private var lastHeadingDeg: Float? = null
+    private var lastHeadingAt = 0L
+
     /** A composed ETA draft on the card, awaiting Jon's acknowledgment.
      *  Compose-and-show only — Atlas cannot send texts (no Hermes send channel). */
     private data class PendingEta(val name: String, val text: String, val at: Long)
     @Volatile private var pendingEta: PendingEta? = null
+
+    // ── v4 navigation state — reset in start() ──
+    /** A resolved destination awaiting Jon's spoken confirmation. */
+    private data class PendingNav(val name: String, val query: String, val lat: Double?, val lon: Double?)
+    @Volatile private var pendingNav: PendingNav? = null
+    /** Several known places matched — Jon picks by name or ordinal. */
+    @Volatile private var pendingNavOptions: List<PendingNav> = emptyList()
+    /** The lane asked a clarifying question; the next utterance refines the query. */
+    @Volatile private var navClarifyQuery: String? = null
+    /** Destination of the route Atlas started (for cards/debrief), if any. */
+    @Volatile private var activeNavName: String? = null
+    /** When Atlas launched a route and started waiting for the guidance stream. */
+    private var awaitingNavSince = 0L
+    private var awaitingNavSpoke = false
+    /** Nav watcher bookkeeping: last instruction/distance seen, the prompt
+     *  thresholds already spoken for the current instruction, reroute watch. */
+    private var lastNavInstruction: String = ""
+    private var lastNavDistanceMi: Double? = null
+    private val navSpokenThresholds = HashSet<Double>()
+    private var lastNavCardKey: String = ""
+    private var lastNavCardSetAt = 0L
+    private var navArrivalHandled = false
+    @Volatile private var navArrivedName: String? = null
+    @Volatile private var navArrivedAt = 0L
 
     /** True while the last spoken reply ended on a question awaiting an answer. */
     @Volatile private var questionExpectant = false
@@ -130,13 +278,10 @@ object Companion {
         return h >= 22 || h < 5
     }
 
-    // Media etiquette (Jon, 2026-11-29): unprompted speech never talks over Jon's
-    // audio. A gated line is held here for up to 60 s and delivered if the media
-    // pauses; otherwise it's dropped — the card already conveyed it.
-    private data class PendingSpeech(val text: String, val deadlineMs: Long)
-    @Volatile private var pendingSpeech: PendingSpeech? = null
-
-    private fun mediaPlaying(): Boolean = DataHub.state.value.media?.playing == true
+    // Media etiquette history: the v3 rule (unprompted speech never talks
+    // over Jon's audio; gated lines parked up to 60 s) was REPLACED by
+    // DUCK, DON'T PAUSE (Jon, 2026-12-02): media playing never blocks or
+    // defers any speech — Atlas speaks with the media ducked softly.
 
     // ───────────────────────── lifecycle ─────────────────────────
 
@@ -233,6 +378,48 @@ object Companion {
         lastDigestAt = 0L
         digestInFlight = false
         pendingEta = null
+        // v4 navigation resets
+        pendingNav = null
+        pendingNavOptions = emptyList()
+        navClarifyQuery = null
+        activeNavName = null
+        awaitingNavSince = 0L
+        awaitingNavSpoke = false
+        lastNavInstruction = ""
+        lastNavDistanceMi = null
+        navSpokenThresholds.clear()
+        lastNavCardKey = ""
+        lastNavCardSetAt = 0L
+        navArrivalHandled = false
+        navArrivedName = null
+        navArrivedAt = 0L
+        // v4 per-drive resets
+        obdCuriousDone = false
+        prevFuelPct = null
+        prevSpeedForFace = 0f
+        prevLimitCrossSpeed = 0f
+        steadyCruiseSince = 0L
+        highSpeedSince = 0L
+        lastHeadingDeg = null
+        lastHeadingAt = 0L
+        CompanionState.snapsThisDrive = 0
+        CompanionState.snapCandidatesThisDrive = 0
+        CompanionState.lastSnapNote = ""
+        unflushedTalk.clear()
+        releaseConversationDuck()
+        summaryInFlight = false
+        summariesInFlight = false
+        lastSummaryTryAt = 0L
+        lastConversationEndAt = 0L
+        chatterModeIdx = 0
+
+        // v4: snap controls (Desk Ghost vocabulary) + stage weather.
+        SnapDetector.onSnap = { count -> onSnap(count) }
+        SnapDetector.start(context.applicationContext)
+        CarWeather.onSnapshot = {
+            // A materially new snapshot: the face glances up at the render.
+            FaceEngine.react(FaceEngine.Reaction.GLANCE_UP)
+        }
 
         val sc = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         scope = sc
@@ -242,6 +429,23 @@ object Companion {
             var wasConnected = false
             while (isActive) {
                 val connected = DataHub.state.value.obd.connected
+                if (connected && !wasConnected) {
+                    // v4 quirks at the start of a drive (face only — no card,
+                    // no words): a stretch as the car wakes, a shiver if the
+                    // engine is stone cold, and a curious look once the
+                    // silent start-of-drive OBD read has had time to land.
+                    FaceEngine.react(FaceEngine.Reaction.STRETCH)
+                    val coolant = DataHub.state.value.obd.coolantF
+                    if (coolant != null && coolant < 60f) {
+                        delay(1_800)
+                        FaceEngine.react(FaceEngine.Reaction.SHIVER)
+                    }
+                    if (!obdCuriousDone) {
+                        obdCuriousDone = true
+                        delay(3_500)
+                        FaceEngine.react(FaceEngine.Reaction.CURIOUS)
+                    }
+                }
                 if (connected && !wasConnected && !greetedThisRun) {
                     greetedThisRun = true
                     delay(4_000)
@@ -298,21 +502,30 @@ object Companion {
                 delay(2_000)
             }
         }
+        // v4 stage weather: keep the top-right furniture fresh — CarWeather
+        // itself decides (15-min freshness, ~3 km moved) whether to fetch.
+        sc.launch {
+            while (isActive) {
+                val st = DataHub.state.value
+                if (st.gpsOk) CarWeather.maybeFetch(st.lat, st.lon, st.roadName)
+                delay(45_000)
+            }
+        }
+        // v4 navigation watcher: 1-second — guidance card, spoken prompts,
+        // reroute relay, arrival, face focus. Owns the nav surface.
+        sc.launch {
+            while (isActive) {
+                try {
+                    navWatchTick()
+                } catch (e: Exception) {
+                    Log.w(TAG, "navWatch: ${e.message}")
+                }
+                delay(1_000)
+            }
+        }
         // Low-fuel line: once per drive at the ≤15% crossing (re-arms after a refuel).
         sc.launch {
             while (isActive) {
-                // Media etiquette: deliver a held proactive line if the audio has
-                // paused inside its 60 s window; drop it silently after that.
-                pendingSpeech?.let { p ->
-                    when {
-                        System.currentTimeMillis() > p.deadlineMs -> pendingSpeech = null
-                        lateNight() -> pendingSpeech = null // R2-8: cards only at night
-                        !mediaPlaying() && !conversationActive && !CompanionState.quietDrive -> {
-                            pendingSpeech = null
-                            speakNow(SpeechKind.PROACTIVE, p.text)
-                        }
-                    }
-                }
                 val fuel = DataHub.state.value.obd.fuelPct
                 if (fuel != null) {
                     if (fuel <= 15 && !fuelSpoken) {
@@ -334,9 +547,11 @@ object Companion {
     fun stop() {
         started = false
         conversationActive = false
+        releaseConversationDuck()
         replyJob?.cancel()
         replyJob = null
         TripTracker.onTripEnd = null
+        SnapDetector.stop()
         WakeSpotter.stop()
         retryJob?.cancel()
         retryJob = null
@@ -371,6 +586,7 @@ object Companion {
         conversationFromWake = fromWake
         heardUtterance = false
         conversationActive = true
+        acquireConversationDuck()
         Voice.stopSpeaking()
         currentUtterance = null
         CompanionState.lastUserLine = ""
@@ -398,10 +614,78 @@ object Companion {
         conversationFromWake = false
         heardUtterance = false
         conversationActive = true
+        acquireConversationDuck() // already held in a live session — idempotent
         CompanionState.lastUserLine = ""
         CompanionState.bump()
         CompanionState.setOrb(OrbState.LISTENING)
         listen(followUp = false)
+    }
+
+    // ───────────────────────── v4 snap controls ─────────────────────────
+
+    /**
+     * Snap events from SnapDetector (Desk Ghost vocabulary, car rules):
+     * ONE snap is context — its headline job is the SHUSH: stop current
+     * speech immediately, mid-utterance. Not speaking: dismiss the card;
+     * nothing up: a small perk of attention. TWO snaps are "hey Atlas" —
+     * the wake-word flow without the word. (3+ never reaches here; the
+     * detector ignores those clusters in the car.)
+     */
+    fun onSnap(count: Int) {
+        mainHandler.post {
+            when (count) {
+                1 -> {
+                    if (CompanionState.orbState == OrbState.SPEAKING) {
+                        shush()
+                    } else if (CompanionState.currentCard != null) {
+                        CompanionState.setCard(null)
+                    } else {
+                        FaceEngine.react(FaceEngine.Reaction.CURIOUS)
+                    }
+                }
+                2 -> {
+                    if (!conversationActive && CompanionState.orbState != OrbState.SPEAKING) {
+                        startConversation()
+                    } else if (CompanionState.orbState == OrbState.SPEAKING) {
+                        bargeIn()
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * The shush: speech stops NOW — the stream is cancelled, Kokoro/local
+     * playback is cut — and, unlike a barge-in, the ears do NOT open: one
+     * snap means "be quiet", not "listen". It does not toggle per-drive
+     * Quiet; it ends the current utterance (and the exchange it was part
+     * of), nothing more.
+     */
+    fun shush() {
+        Log.i(TAG, "Snap shush — cutting speech, no follow-up")
+        replyJob?.cancel()
+        replyJob = null
+        utteranceWaiters.clear()
+        // Null the utterance BEFORE stopping the voice: stopSpeaking can
+        // fire onUtteranceDone synchronously, and onSpoken must see this
+        // utterance as already-retired so no follow-up listen opens.
+        currentUtterance = null
+        conversationActive = false
+        questionExpectant = false
+        // The shush itself doesn't drop the media duck (Jon's rule) — the
+        // exchange is retired, so the duck releases on the standard grace:
+        // if Jon re-engages within it, the duck never drops at all.
+        scheduleUtteranceDuckRelease()
+        Voice.stopSpeaking()
+        if (CompanionState.orbState == OrbState.SPEAKING) {
+            CompanionState.setOrb(if (CompanionState.hermesUp) OrbState.IDLE else OrbState.OFFLINE)
+        }
+    }
+
+    /** Setup's snap toggle: flips the pref and the detector together. */
+    fun setSnapsEnabled(context: Context, enabled: Boolean) {
+        Prefs.snapsEnabled = enabled
+        SnapDetector.setEnabled(context.applicationContext, enabled)
     }
 
     private fun listen(followUp: Boolean) = listenAttempt(followUp, attempt = 0)
@@ -469,8 +753,71 @@ object Companion {
     private fun endConversation() {
         conversationActive = false
         questionExpectant = false
+        if (heardUtterance) lastConversationEndAt = System.currentTimeMillis()
+        // The conversation closed: media returns to full volume.
+        releaseConversationDuck()
         if (CompanionState.orbState == OrbState.LISTENING || CompanionState.orbState == OrbState.THINKING) {
             CompanionState.setOrb(if (CompanionState.hermesUp) OrbState.IDLE else OrbState.OFFLINE)
+        }
+        // A conversation just closed: summarize the new talk for Hermes.
+        flushConversationSummary()
+    }
+
+    private fun noteTranscript(line: String) {
+        unflushedTalk.addLast(line)
+        while (unflushedTalk.size > 48) unflushedTalk.removeFirst()
+    }
+
+    /**
+     * Post-conversation summary (Jon, 2026-12-02): when a conversation
+     * closes, and again at drive end, the NEW talk since the last flush is
+     * summarized in 2–4 sentences and queued for Hermes (delivered through
+     * the captures channel's retry discipline — see ConversationSummaries).
+     * The summary is written by the fast lane OFF the live path (the
+     * conversation is already over; nothing here can add latency to a
+     * turn). If the lane can't be reached, an honest extractive fallback —
+     * the topics Jon raised, in his own words — is queued instead, so the
+     * talk is never silently lost.
+     */
+    private fun flushConversationSummary() {
+        if (unflushedTalk.size < 2 || summaryInFlight) return // not a real exchange yet
+        val fresh = unflushedTalk.toList()
+        unflushedTalk.clear()
+        summaryInFlight = true
+        val sc = scope
+        if (sc == null) {
+            summaryInFlight = false
+            return
+        }
+        val talk = fresh.joinToString("\n")
+        sc.launch(Dispatchers.IO) {
+            try {
+                val summary = HermesClient.chat(
+                    "You summarize a spoken car conversation for Atlas's long-term memory. " +
+                        "Write 2–4 plain sentences covering the topics discussed and any " +
+                        "decisions, plans or requests Jon made. Plain text, no preamble, " +
+                        "no markdown. If the exchange was trivial (one quick question), " +
+                        "one sentence is fine.",
+                    emptyList(),
+                    "Summarize this conversation:\n$talk",
+                    recordDiagnostics = false,
+                )?.trim()?.takeIf { it.isNotBlank() } ?: run {
+                    // Lane unreachable: queue the extractive fallback.
+                    val topics = fresh.filter { it.startsWith("Jon:") }
+                        .map { it.removePrefix("Jon:").trim() }
+                        .filter { it.isNotBlank() }
+                    if (topics.isEmpty()) null
+                    else "In the car, Jon talked with Atlas about: " +
+                        topics.joinToString("; ") { it.take(80) } + "."
+                }
+                if (summary != null) {
+                    ConversationSummaries.enqueue(summary)
+                    Prefs.lastSummaryText = summary
+                    Log.i(TAG, "Conversation summary queued for Hermes (${summary.length} chars)")
+                }
+            } finally {
+                summaryInFlight = false
+            }
         }
     }
 
@@ -478,6 +825,7 @@ object Companion {
 
     private fun handleUtterance(raw: String) {
         val text = raw.trim()
+        if (text.isNotBlank()) noteTranscript("Jon: $text")
         heardUtterance = true
         CompanionState.lastUserLine = text
         CompanionState.bump()
@@ -515,6 +863,63 @@ object Companion {
                 }
                 else -> pendingEta = null
             }
+        }
+
+        // v4 navigation: pick from offered places, confirm or cancel a
+        // resolved destination, answer a clarifying question, or start a
+        // new request. All before the generic branch table — a "yes" here
+        // belongs to the route, not to anything else.
+        if (pendingNavOptions.isNotEmpty()) {
+            val opts = pendingNavOptions
+            val pick = opts.firstOrNull { o ->
+                t.contains(o.name.lowercase()) ||
+                    (t.contains("first") && opts.indexOf(o) == 0) ||
+                    (t.contains("second") && opts.indexOf(o) == 1) ||
+                    (t.contains("third") && opts.indexOf(o) == 2)
+            }
+            pendingNavOptions = emptyList()
+            if (pick != null) {
+                confirmNav(pick)
+                return
+            }
+            // Anything else falls through as a fresh request.
+        }
+        pendingNav?.let { p ->
+            val yes = t == "yes" || t == "ok" || t == "okay" || t.startsWith("yes") ||
+                t.startsWith("yeah") || t.startsWith("yep") || t.startsWith("sure") || t.startsWith("go ahead")
+            val no = t == "no" || t.startsWith("no ") || t.startsWith("don't") ||
+                t.startsWith("do not") || t.contains("cancel")
+            when {
+                yes -> {
+                    pendingNav = null
+                    launchNav(p)
+                    return
+                }
+                no -> {
+                    pendingNav = null
+                    localReply(
+                        "Okay — no navigation.",
+                        CompCard("NAVIGATE", "Cancelled", p.name, CardKind.INFO),
+                    )
+                    return
+                }
+                else -> pendingNav = null
+            }
+        }
+        navClarifyQuery?.let { original ->
+            navClarifyQuery = null
+            startNavRequest("$original $text")
+            return
+        }
+        val navQuery = listOf(
+            "navigate to ", "directions to ", "take me to ", "drive to ",
+            "nav to ", "get directions to ", "how do i get to ",
+            "navigate ", "directions ",
+        ).firstOrNull { t.startsWith(it) }?.let { text.substring(it.length) }
+            ?: if (t == "take me home" || t == "navigate home" || t == "go home") "home" else null
+        if (navQuery != null) {
+            startNavRequest(navQuery)
+            return
         }
 
         // v3.2 intent parsing, resolved before the branch table.
@@ -649,22 +1054,103 @@ object Companion {
                 CompanionState.roadTripMode = false
                 localReply("Road-trip mode off.", CompCard("ROAD TRIP", "Road-trip mode off", "", CardKind.INFO))
             }
+            // ── v4 universal ask-cards: anything Jon asks for renders as a
+            // card beside the face (ghost system), never a page change ──
+            (t == "clear" || t == "close" || t == "dismiss" ||
+                t.contains("clear the card") || t.contains("close the card")) &&
+                t.split(Regex("\\s+")).size <= 4 -> {
+                // Desk Ghost's "clear": the card goes away, silently.
+                CompanionState.setCard(null)
+                conversationActive = false
+                endConversation()
+            }
+            t.contains("weather") || t.contains("forecast") -> {
+                val wx = CarWeather.current
+                if (wx != null) {
+                    localReply(
+                        wx.spoken(),
+                        CompCard(
+                            "WEATHER", "${wx.tempF}° · ${wx.condition}",
+                            "", CardKind.WEATHER, lines = wx.cardLines(),
+                        ),
+                    )
+                } else {
+                    CarWeather.maybeFetch(s.lat, s.lon, s.roadName)
+                    localReply(
+                        "No weather yet — it lands at the top-right of the stage as soon as it comes in.",
+                        CompCard("WEATHER", "Weather on its way", "Watch the top-right corner of the stage.", CardKind.INFO),
+                    )
+                }
+            }
+            t.contains("gauge") || t.contains("dashboard") || t.contains("dash") && t.contains("show") -> {
+                // Gauges as a rows card (Desk RowsCard shape), not the page.
+                val o = s.obd
+                val rows = mutableListOf<Pair<String, String>>()
+                if (o.connected) {
+                    o.rpm?.let { rows += "Engine" to "%,d rpm".format(it) }
+                    o.coolantF?.let { rows += "Coolant" to "${it.roundToInt()}°F" }
+                    o.fuelPct?.let { rows += "Fuel" to "$it%" }
+                    o.voltage?.let { rows += "Battery" to "%.1f V".format(it) }
+                    o.load?.let { rows += "Load" to "$it%" }
+                    o.intakeF?.let { rows += "Intake air" to "${it.roundToInt()}°F" }
+                }
+                localReply(
+                    carHealthSpoken(s),
+                    CompCard(
+                        "GAUGES", carHealthHeadline(s),
+                        if (rows.isEmpty()) "The engine link isn't up yet." else "",
+                        CardKind.INFO, rows = rows.take(5),
+                    ),
+                )
+            }
+            t.contains("everything") || t.contains("all the data") || t.contains("all data") -> {
+                val rows = s.extended.entries.take(5).map { it.key to it.value }
+                localReply(
+                    if (rows.isEmpty()) "The extended sensors haven't verified any streams yet — they check themselves while you drive."
+                    else "Here's everything the car's extended sensors are reporting.",
+                    CompCard(
+                        "EVERYTHING", "${s.censusCount} data points",
+                        if (rows.isEmpty()) "No verified extended streams yet." else "",
+                        CardKind.INFO, rows = rows,
+                    ),
+                )
+            }
+            (t.contains("home") || t.contains("house")) &&
+                (t.contains("status") || t.contains("how") || t.contains("check")) -> {
+                pollHomeStatus()
+                val home = CompanionState.homeStatus
+                localReply(
+                    if (home == "—") "I don't have a fresh home status yet — asking the house now."
+                    else "Home status: ${home.lowercase()}.",
+                    CompCard("HOME STATUS", if (home == "—") "Asking the house…" else home, "", CardKind.INFO),
+                )
+            }
             t.contains("code") || t.contains("check engine") || t.contains("fault") ||
                 t.contains("what's wrong") || t.contains("whats wrong") ||
                 t.contains("what is wrong") || t.contains("anything wrong") -> {
-                // F6: on demand, codes are answered anytime — from the stored
+                // On demand, codes are answered anytime — from the stored
                 // plain-English explanations, never as raw code strings.
+                // This ask IS the delivery now (v4 removed parked delivery),
+                // so the codes answered here are marked told.
                 val dtc = dtcSpoken(s)
                 val spoken = if (t.contains("tire") || t.contains("tyre")) "${tiresSpoken(s)} $dtc" else dtc
+                s.obd.dtcs.forEach { CodeExplanations.markTold(it.code) }
                 localReply(
                     spoken,
                     CompCard("FAULTS", dtcHeadline(s), dtc, CardKind.INFO),
                 )
             }
             t.contains("tire") || t.contains("tyre") -> {
+                val nowMs = System.currentTimeMillis()
+                val rows = Wheel.entries.mapNotNull { w ->
+                    s.tires[w]?.takeIf { nowMs - it.seenAt < 10 * 60_000 }?.let { tr ->
+                        w.label to "${tr.psi.roundToInt()} PSI" +
+                            (tr.tempF?.let { " · ${it.roundToInt()}°F" } ?: "")
+                    }
+                }
                 localReply(
                     tiresSpoken(s),
-                    CompCard("TIRES", tiresHeadline(s), tiresSpoken(s), CardKind.INFO),
+                    CompCard("TIRES", tiresHeadline(s), tiresSpoken(s), CardKind.INFO, rows = rows),
                 )
             }
             t.contains("fuel") || t.contains("gauge") || t.contains("engine health") ||
@@ -792,7 +1278,10 @@ object Companion {
         CompanionState.setOrb(OrbState.THINKING)
         val sc = scope ?: return
         sc.launch(Dispatchers.IO) {
-            val reply = HermesClient.chatHermes(
+            // A live conversational turn Jon is waiting on: the fast lane
+            // answers (v4 conversationalist rule — Hermes never blocks or
+            // slows a live turn; it engages only on lane failure).
+            val reply = HermesClient.chat(
                 systemPrompt(), history.toList(),
                 "Compose a very short text message to $name from Jon with his estimated arrival time. " +
                     "There is NO navigation running, so base it on what you know and phrase it as an " +
@@ -875,6 +1364,7 @@ object Companion {
     private fun localReply(spoken: String, card: CompCard) {
         CompanionState.lastAtlasLine = spoken
         CompanionState.bump()
+        noteTranscript("Atlas: $spoken")
         CompanionState.setCard(card)
         speak(SpeechKind.EXCHANGE, spoken, followUp = true)
     }
@@ -934,15 +1424,29 @@ object Companion {
             }
             history.addLast(HermesClient.Turn(userText, reply))
             while (history.size > 6) history.removeFirst()
+            noteTranscript("Atlas: $reply")
             // A reply that ends on a question holds the EXPECTANT face (spec H).
             questionExpectant = reply.trimEnd().trimEnd('.', ' ').endsWith("?")
             CompanionState.lastAtlasLine = reply
             CompanionState.bump()
-            // card: headline = first sentence, sub = the rest
-            val cut = reply.indexOf(". ").let { if (it in 1..120) it + 1 else minOf(reply.length, 90) }
-            val headline = reply.substring(0, cut).trim()
-            val sub = reply.substring(cut).trim().take(90)
-            CompanionState.setCard(CompCard("ATLAS", headline, sub, CardKind.INFO))
+            // Ghost card grammar (v4): the reply becomes a side-zone card —
+            // key–value rows when the reply is shaped like them, otherwise
+            // the lead sentence as headline and the rest as body lines.
+            val rows = CarCards.parseRows(reply)
+            val answerLines = CarCards.toAnswerLines(reply)
+            CompanionState.setCard(
+                if (rows.size >= 2) {
+                    CompCard(
+                        "ATLAS", answerLines.firstOrNull() ?: "Atlas",
+                        "", CardKind.INFO, rows = rows,
+                    )
+                } else {
+                    CompCard(
+                        "ATLAS", answerLines.firstOrNull() ?: reply.take(90),
+                        "", CardKind.INFO, lines = answerLines.drop(1),
+                    )
+                }
+            )
             if (spokenText.isBlank()) {
                 // The fallback chat path produced the reply — nothing spoken yet.
                 speak(SpeechKind.EXCHANGE, reply, followUp = true)
@@ -978,31 +1482,24 @@ object Companion {
     // ───────────────────────── speech ─────────────────────────
 
     /**
-     * The one speech gate. Rules (Jon, 2026-11-29):
-     *  - SAFETY always speaks immediately, even over audio.
-     *  - EXCHANGE (anything in an exchange Jon initiated — wake word, knob press, a
-     *    question he asked) always speaks; the media gate never applies to it.
-     *  - PROACTIVE (greeting, chatter, offers, offline updates, ordinary alerts) is
-     *    silenced by Quiet, and while media is PLAYING it does not talk over the
-     *    audio: with [holdIfBlocked] the line is parked for up to 60 s and delivered
-     *    if the media pauses, else dropped (the card already showed it); without it,
-     *    the line is dropped outright.
+     * The one speech gate. Rules (Jon, 2026-11-29; media rule CORRECTED
+     * 2026-12-02 — DUCK, DON'T PAUSE):
+     *  - SAFETY always speaks immediately.
+     *  - EXCHANGE (anything in an exchange Jon initiated) always speaks.
+     *  - PROACTIVE (greeting, chatter, offers, ordinary alerts) is silenced
+     *    by Quiet and by late-night manners — and by NOTHING ELSE. Media
+     *    playing is NOT a blocker: ducking is not interruption, so Atlas
+     *    speaks over the music/audiobook with the media ducked softly
+     *    (see the duck machinery at speakNow). Whether he speaks at all is
+     *    governed by Quiet / per-drive settings / chattiness, never by
+     *    what's playing.
      */
-    private fun speak(kind: SpeechKind, text: String, followUp: Boolean = false, holdIfBlocked: Boolean = true) {
+    private fun speak(kind: SpeechKind, text: String, followUp: Boolean = false) {
         if (kind == SpeechKind.PROACTIVE) {
             // Late-night manners (R2-8): non-essential proactive speech is
             // cards-only between 22:00 and 05:00.
             if (lateNight()) return
             if (CompanionState.quietDrive) return
-            if (mediaPlaying()) {
-                if (holdIfBlocked) {
-                    pendingSpeech = PendingSpeech(text, System.currentTimeMillis() + 60_000)
-                    Log.i(TAG, "Media playing — holding proactive line for up to 60 s")
-                } else {
-                    Log.i(TAG, "Media playing — dropping proactive line (card only)")
-                }
-                return
-            }
         }
         speakNow(kind, text, followUp)
     }
@@ -1011,6 +1508,10 @@ object Companion {
         val id = "utt-${utteranceSeq.incrementAndGet()}"
         currentUtterance = id
         currentUtteranceFollowUp = followUp
+        // Standalone utterance (no conversation session holding the duck):
+        // take the MAY_DUCK focus for this utterance; onSpoken schedules
+        // its release. Inside a conversation the session duck covers it.
+        if (!conversationActive) duckForStandaloneUtterance()
         if (Voice.ttsReady) {
             CompanionState.setOrb(OrbState.SPEAKING)
             FaceEngine.onSentenceBoundary() // the face blinks in time with speech (spec H)
@@ -1046,6 +1547,10 @@ object Companion {
         } else if (followUp) {
             conversationActive = false
         }
+        // A standalone utterance just ended: release its duck (with a
+        // short grace window so a queued back-to-back line keeps it).
+        // Inside a conversation the session duck is untouched.
+        if (!conversationActive) scheduleUtteranceDuckRelease()
     }
 
     // ───────────────────────── greeting ─────────────────────────
@@ -1076,31 +1581,19 @@ object Companion {
         val nav = s.nav?.takeIf { now - it.updatedAt < 5 * 60_000 }
         if (nav != null && nav.instruction.isNotBlank()) parts += "Next: ${nav.instruction}."
 
-        // v3.2 greeting slots — at most two extras, in priority order: a new
-        // pending code (F-3), maintenance (R2-4), battery prophecy (R3-2),
-        // one medical-chart trend (F-4). Late night: the greeting stays
-        // minimal — daypart and fuel only (R2-8).
+        // v4 OBD SILENCE: the greeting carries NO OBD-initiated extras any
+        // more. The v3.2 slots — pending-code notes, maintenance due,
+        // battery prophecy, medical-chart trends, plain-English code
+        // explanations — were all OBD surfacing by another name, and Jon's
+        // ruling removes them: those things are recorded and answered on
+        // request, never announced. What remains is the greeting itself:
+        // daypart, fuel, tires (BLE, not OBD), the engine warming line and
+        // the nav next step. Late night stays minimal (R2-8).
         if (lateNight()) {
             val minimal = mutableListOf(parts.first())
             s.obd.fuelPct?.let { minimal += "Fuel's at $it%." }
             parts.clear()
             parts.addAll(minimal)
-        } else {
-            val extras = mutableListOf<String>()
-            // F6 first: one-time plain-English explanations for codes present
-            // at drive start (urgent first, max 2 — they head the extras, so
-            // the take(2) below always includes them; mark those told).
-            val toTell = CodeExplanations.untold(s.obd.dtcs).take(2)
-            toTell.forEach { extras += CodeExplanations.lineFor(it) }
-            val knownCodes = s.obd.dtcs.map { it.code }.toSet()
-            FullSight.drainPendingNotes()
-                .firstOrNull { note -> knownCodes.none { note.contains(it) } }
-                ?.let { extras += it }
-            Maintenance.evaluate()?.let { extras += it }
-            if (extras.size < 2) BatteryHealth.evaluate()?.let { extras += it }
-            if (extras.size < 2) MedChart.evaluate()?.let { extras += it }
-            parts.addAll(extras.take(2))
-            toTell.forEach { CodeExplanations.markTold(it.code) }
         }
 
         val text = parts.joinToString(" ")
@@ -1112,7 +1605,7 @@ object Companion {
         // Media etiquette: if audio is already playing, the greeting is card-only —
         // no speech, no hold. lastGreetingAt was still stamped above, so the hour
         // rule won't re-attempt it minutes later.
-        speak(SpeechKind.PROACTIVE, text, holdIfBlocked = false)
+        speak(SpeechKind.PROACTIVE, text)
     }
 
     private fun tireGreetingLine(s: VehicleState): String? {
@@ -1129,14 +1622,27 @@ object Companion {
     // ───────────────────────── idle chatter ─────────────────────────
 
     /**
-     * Occasionally, while cruising, Atlas says one interesting thing about where Jon
-     * is — a fact about this road, this town, a landmark, the local history. Keyed to
-     * the car's GPS fix ONLY (lat/lon/heading/speed from LocationSource; the OSM road
-     * name and nav street are supporting context when present — never IP or network
-     * location). Gates: speed > 10 mph, orb IDLE, no conversation, no active alerts,
-     * not Quiet, Hermes up. Cadence: at most one attempt per ~4 minutes, and only on
-     * a context change — a new road, ~2.5 miles traveled since the last fact, or the
-     * first fact of the drive. Hermes may answer PASS, which means silence.
+     * Atlas, conversational on his own (Jon, 2026-12-02 — temperament
+     * raised from reactive-with-greetings): during idle stretches he
+     * OPENS conversation, he doesn't just comment. Modes rotate:
+     *  - OPENER: a substantive observation from live drive context (trip,
+     *    weather, road, time of day) — often ending in a genuine question.
+     *  - FACT: the original GPS place fact (the only mode that needs a
+     *    context change: new road, or ~2.5 mi traveled since the last).
+     *  - CALLBACK: picks up a thread from an earlier conversation — the
+     *    material is the conversation summaries bound for Hermes plus
+     *    this drive's own talk.
+     *  - FOLLOWUP: a thread-keeping question while the last conversation
+     *    is still warm (closed < 12 min ago).
+     * A spoken line that ends in a question opens an expectant listen
+     * window — Jon can simply answer; silence closes it again.
+     * Hard gates (unchanged): speed > 10 mph, orb IDLE, no conversation,
+     * no active alerts, no sticky/alert card up, not Quiet, brain up, no
+     * nav maneuver imminent. Media playing is NOT a gate — proactive
+     * speech ducks like all speech now (DUCK, DON'T PAUSE). The lane may
+     * answer PASS, which means silence: better quiet than filler.
+     * Cadence: one attempt per ~2.5 min (road-trip ~2 min; late night
+     * 8 min and subdued, per late-night manners).
      */
     private fun maybeChatter() {
         if (chatterInFlight || conversationActive) return
@@ -1148,42 +1654,59 @@ object Companion {
         if (card != null && (card.sticky || card.kind == CardKind.ALERT)) return
         val speed = s.bestSpeed ?: 0f
         if (speed <= 10f) return
-        // Media etiquette: chatter is the most skippable speech there is — while
-        // audio is playing, skip this cycle entirely (no Hermes call, no card, no
-        // queue of facts building up).
-        if (s.media?.playing == true) return
-        // GPS only: no fix, no chatter — skip rather than invent a location.
-        val lat = s.lat
-        val lon = s.lon
-        if (!s.gpsOk || lat == null || lon == null) return
-
         val now = System.currentTimeMillis()
-        // Never talk over an upcoming maneuver: a nav next-turn within 0.3 mi
-        // silences chatter for this cycle (the turn prompt owns the floor).
+        // Never talk over an upcoming maneuver: a nav next-turn within
+        // 0.3 mi silences chatter for this cycle (the turn prompt owns
+        // the floor).
         val navSoon = s.nav?.takeIf { now - it.updatedAt < 5 * 60_000 }
         if (navSoon != null) {
             val miles = navDistanceMiles(navSoon.distance)
             if (miles != null && miles < 0.3) return
         }
-        // Cadence: ~4 min normally; doubled late at night (R2-8); ~2.5 min in
-        // road-trip mode (R3-3).
         val chatterIntervalMs = when {
-            CompanionState.roadTripMode -> 150_000L
+            CompanionState.roadTripMode -> 120_000L
             lateNight() -> 480_000L
-            else -> 240_000L
+            else -> 150_000L
         }
         if (now - lastChatterAt < chatterIntervalMs) return
+
+        // Mode rotation: the first mode whose preconditions hold wins.
+        val lat = s.lat
+        val lon = s.lon
+        val hasFix = s.gpsOk && lat != null && lon != null
         val road = s.roadName
         val roadChanged = road != null && road != lastChatterRoad
-        val moved = if (lastChatterLat != null && lastChatterLon != null) {
-            Geo.distanceM(lat, lon, lastChatterLat!!, lastChatterLon!!)
+        val moved = if (hasFix && lastChatterLat != null && lastChatterLon != null) {
+            Geo.distanceM(lat!!, lon!!, lastChatterLat!!, lastChatterLon!!)
         } else Double.MAX_VALUE
-        if (lastChatterAt != 0L && !roadChanged && moved < 4_023) return // no new context yet
+        val factReady = hasFix && (lastChatterAt == 0L || roadChanged || moved >= 4_023)
+        val callbackReady = Prefs.lastSummaryText.isNotBlank() || unflushedTalk.isNotEmpty() || history.isNotEmpty()
+        val followupReady = lastConversationEndAt != 0L &&
+            now - lastConversationEndAt < 12 * 60_000 && history.isNotEmpty()
+        val modes = listOf("OPENER", "FACT", "CALLBACK", "FOLLOWUP")
+        var mode: String? = null
+        for (k in modes.indices) {
+            val m = modes[(chatterModeIdx + k) % modes.size]
+            val ok = when (m) {
+                "FACT" -> factReady
+                "CALLBACK" -> callbackReady
+                "FOLLOWUP" -> followupReady
+                else -> true // OPENER needs nothing but the drive itself
+            }
+            if (ok) {
+                mode = m
+                chatterModeIdx = (chatterModeIdx + k + 1) % modes.size
+                break
+            }
+        }
+        if (mode == null) return
 
-        // Stamp the attempt now: the cadence holds even if Hermes passes or fails.
+        // Stamp the attempt now: the cadence holds even if the lane passes.
         lastChatterAt = now
-        lastChatterLat = lat
-        lastChatterLon = lon
+        if (hasFix) {
+            lastChatterLat = lat
+            lastChatterLon = lon
+        }
         lastChatterRoad = road
         chatterInFlight = true
 
@@ -1193,24 +1716,71 @@ object Companion {
         val navStreet = s.nav?.takeIf { now - it.updatedAt < 5 * 60_000 }?.instruction?.takeIf { it.isNotBlank() }
         val used = if (usedChatterSubjects.isEmpty()) "nothing yet"
             else usedChatterSubjects.joinToString("; ")
-        val prompt = """
-            Idle moment on the drive — this is your co-pilot chatter, not an answer to a question.
-            Jon's position comes from the car's own GPS: latitude ${"%.2f".format(lat)}, longitude ${"%.2f".format(lon)},
-            $heading, speed ${speed.roundToInt()} mph, ${SimpleDateFormat("h:mm a", Locale.US).format(Date())}.
-            ${if (road != null) "The road he's on is $road." else "The road name is unknown — key the fact to the coordinates: the town, township or area he's passing through."}
-            ${if (navStreet != null) "Navigation says: $navStreet." else ""}
-            Give ONE interesting fact tied to this exact position — this road, this town or area, a landmark
-            he's passing, the geography, the local history — ${
-                when {
-                    CompanionState.roadTripMode -> "in up to three sentences with a little more color; there's a passenger along for the ride"
-                    lateNight() -> "in ONE short sentence; it's late and he's tired"
-                    else -> "in at most two short sentences"
-                }
-            }, conversational
-            co-pilot tone, plain spoken words, no markdown. Already mentioned this drive: $used — pick
-            something different. If you don't know anything specific and true about this exact place, reply
-            with exactly PASS and nothing else. Never invent a fact.
-        """.trimIndent().replace('\n', ' ')
+        val timeStr = SimpleDateFormat("h:mm a", Locale.US).format(Date())
+        val placeLine = if (hasFix) {
+            "Jon's position from the car's own GPS: latitude ${"%.2f".format(lat!!)}, longitude ${"%.2f".format(lon!!)}, " +
+                "$heading, speed ${speed.roundToInt()} mph, $timeStr. " +
+                if (road != null) "The road he's on is $road." else "The road name is unknown."
+        } else {
+            "His exact position is unknown right now — do NOT claim a place; key the line to the drive itself. It's $timeStr."
+        }
+        val driveLine = "This drive so far: ${TripTracker.activeMinutes} minutes in." +
+            (CarWeather.current?.let { " Weather: ${it.condition.lowercase()}, ${it.tempF} degrees." } ?: "") +
+            (s.obd.fuelPct?.let { " Fuel at $it percent." } ?: "")
+        val lengthRule = when {
+            CompanionState.roadTripMode -> "in up to three sentences with a little more color; there's a passenger along for the ride"
+            lateNight() -> "in ONE short sentence; it's late and he's tired"
+            else -> "in at most two short sentences"
+        }
+        val prompt = when (mode) {
+            "FACT" -> """
+                Idle moment on the drive — this is your co-pilot chatter, not an answer to a question.
+                $placeLine
+                ${if (navStreet != null) "Navigation says: $navStreet." else ""}
+                Give ONE interesting fact tied to this exact position — this road, this town or area, a landmark
+                he's passing, the geography, the local history — $lengthRule, conversational
+                co-pilot tone, plain spoken words, no markdown. Already mentioned this drive: $used — pick
+                something different. If you don't know anything specific and true about this exact place, reply
+                with exactly PASS and nothing else. Never invent a fact.
+            """.trimIndent().replace('\n', ' ')
+            "CALLBACK" -> {
+                val material = buildString {
+                    if (Prefs.lastSummaryText.isNotBlank()) append("Summary of an earlier conversation: ${Prefs.lastSummaryText} ")
+                    val tail = unflushedTalk.takeLast(6)
+                    if (tail.isNotEmpty()) append("Recent talk this drive: ${tail.joinToString(" ")}")
+                }.trim()
+                """
+                Idle moment on the drive — pick up a thread from earlier, like a friend would.
+                $placeLine $driveLine
+                Earlier conversation material: $material
+                Pick up ONE thread from that material — a follow-up question, an idea worth revisiting,
+                a decision to check back on — referencing it naturally, $lengthRule, plain spoken words,
+                no markdown. Already mentioned this drive: $used. If there is genuinely nothing to pick
+                up, reply with exactly PASS and nothing else. Never invent a past conversation.
+            """.trimIndent().replace('\n', ' ')
+            }
+            "FOLLOWUP" -> {
+                val last = history.lastOrNull()
+                """
+                The conversation paused a few minutes ago — keep the thread alive if it deserves it.
+                $placeLine $driveLine
+                The most recent exchange — Jon: "${last?.user ?: ""}" / Atlas: "${last?.assistant ?: ""}".
+                Ask ONE natural follow-up question that goes one level deeper on that topic — don't
+                repeat what was already said, $lengthRule, plain spoken words, no markdown. If the
+                thread is clearly finished, reply with exactly PASS and nothing else.
+            """.trimIndent().replace('\n', ' ')
+            }
+            else -> """
+                Idle moment on the drive — start a conversation, don't just comment.
+                $placeLine $driveLine
+                Offer ONE substantive observation drawn from this drive — the trip so far, the weather,
+                the road, the time of day, how the drive feels — and if it comes naturally, end with a
+                genuine question that invites Jon to talk or brainstorm with you. Substantive, not
+                filler; no small-talk clichés ("nice day, huh"), $lengthRule, plain spoken words, no
+                markdown. Already mentioned this drive: $used — say something different. If you have
+                nothing genuine, reply with exactly PASS and nothing else. Never invent a fact.
+            """.trimIndent().replace('\n', ' ')
+        }
 
         val sc = scope ?: run { chatterInFlight = false; return }
         sc.launch(Dispatchers.IO) {
@@ -1218,29 +1788,45 @@ object Companion {
                 val reply = HermesClient.chat(systemPrompt(), emptyList(), prompt)
                 if (reply == null) return@launch // unreachable: stay silent, cadence already stamped
                 if (reply.trim().trimEnd('.').equals("PASS", ignoreCase = true)) return@launch
-                // An alert or a conversation outranks chatter: if the moment has
-                // passed while Hermes was thinking, drop the fact entirely.
+                // An alert or a conversation outranks chatter: if the moment
+                // has passed while the brain was thinking, drop the line.
                 if (conversationActive || CompanionState.quietDrive) return@launch
                 if (CompanionState.orbState != OrbState.IDLE) return@launch
                 if (DataHub.state.value.activeAlerts.isNotEmpty()) return@launch
-                if (DataHub.state.value.media?.playing == true) return@launch // audio started meanwhile
 
-                val subject = road ?: "${"%.2f".format(lat)}, ${"%.2f".format(lon)}"
+                val subject: String = road ?: if (hasFix) "${"%.2f".format(lat!!)}, ${"%.2f".format(lon!!)}" else (mode ?: "OPENER")
                 usedChatterSubjects += subject
                 usedChatterSubjects += reply.take(48)
                 TripTracker.noteFact()
                 CompanionState.lastAtlasLine = reply
                 CompanionState.bump()
                 val cut = reply.indexOf(". ").let { if (it in 1..120) it + 1 else minOf(reply.length, 90) }
+                val crown = when (mode) {
+                    "FACT" -> (road ?: "AROUND YOU").uppercase()
+                    "CALLBACK" -> "EARLIER"
+                    else -> "ATLAS"
+                }
                 CompanionState.setCard(
                     CompCard(
-                        (road ?: "AROUND YOU").uppercase(),
+                        crown,
                         reply.substring(0, cut).trim(),
                         reply.substring(cut).trim().take(90),
                         CardKind.INFO,
                     )
                 )
-                speak(SpeechKind.PROACTIVE, reply, holdIfBlocked = false)
+                if (reply.trimEnd().endsWith("?")) {
+                    // Expectant window: Atlas asked — Jon can just answer.
+                    // The session duck engages; silence closes it again via
+                    // the normal listen timeout → endConversation.
+                    conversationActive = true
+                    conversationFromWake = false
+                    heardUtterance = false
+                    acquireConversationDuck()
+                    noteTranscript("Atlas: $reply")
+                    speak(SpeechKind.PROACTIVE, reply, followUp = true)
+                } else {
+                    speak(SpeechKind.PROACTIVE, reply)
+                }
             } finally {
                 chatterInFlight = false
             }
@@ -1288,35 +1874,349 @@ object Companion {
     /** TripTracker finished a real trip: card + spoken debrief (PROACTIVE rules).
      *  In road-trip mode the debrief goes long-form with the drive's highlights (R3-3). */
     private fun onTripDebrief(headline: String, sub: String, summary: String, highlights: List<String>) {
+        // Drive end: any talk not yet summarized goes to Hermes too.
+        flushConversationSummary()
         val roadTrip = CompanionState.roadTripMode
         CompanionState.roadTripMode = false // arrival / service stop ends road-trip mode
         TripTracker.lastTripMpg?.let { MedChart.recordTripMpg(it) } // F-4 fuel-economy sample
-        // F6: codes seen this trip that were never explained get their ONE
-        // plain-English explanation here, parked at the end of the drive —
-        // spoken and on the card, no raw code strings, never repeated. Codes
-        // a whole trip didn't see have fully cleared: forget them, so a
-        // return on a later drive earns one fresh explanation.
+        // v4: NO parked code delivery (the F6 debrief explanations are gone —
+        // OBD never initiates). Instead, the codes this trip carried join
+        // KNOWN CODES = BASELINE: from the next drive on they are recorded
+        // noise with zero salience. Codes a whole trip didn't see have fully
+        // cleared, so their told-state is forgotten — a return earns one
+        // fresh on-request explanation, as before.
         val seenDtcs = TripTracker.codesSeenThisTrip()
-        val toTell = CodeExplanations.untold(seenDtcs).take(2)
-        val codeLines = toTell.map { CodeExplanations.lineFor(it) }
-        toTell.forEach { CodeExplanations.markTold(it.code) }
+        if (seenDtcs.isNotEmpty()) {
+            Prefs.baselineCodes = Prefs.baselineCodes + seenDtcs.map { it.code }
+        }
         CodeExplanations.forgetUnseen(seenDtcs.map { it.code }.toSet())
-        val spokenBase = "That's the trip: $headline." + if (sub.isNotEmpty()) " $sub." else ""
-        var spoken = if (roadTrip && highlights.isNotEmpty()) {
+        // v4 navigation folds into the debrief: a recent arrival leads it.
+        val arrivedLine = navArrivedName
+            ?.takeIf { System.currentTimeMillis() - navArrivedAt < 10 * 60_000 }
+            ?.let { "Arrived at $it. " }
+        val spokenBase = (arrivedLine ?: "") + "That's the trip: $headline." + if (sub.isNotEmpty()) " $sub." else ""
+        val spoken = if (roadTrip && highlights.isNotEmpty()) {
             spokenBase + " " + highlights.joinToString(". ") + "."
         } else spokenBase
-        if (codeLines.isNotEmpty()) spoken += " " + codeLines.joinToString(" ")
         Prefs.lastTripSummary = spoken
         Prefs.lastTripAt = System.currentTimeMillis()
-        var cardSub = if (roadTrip && highlights.isNotEmpty()) highlights.joinToString(" · ") else sub
-        if (codeLines.isNotEmpty()) {
-            cardSub = listOf(cardSub, codeLines.joinToString(" ")).filter { it.isNotBlank() }.joinToString(" · ")
-        }
+        val cardSub = (if (roadTrip && highlights.isNotEmpty()) highlights.joinToString(" · ") else sub) +
+            (arrivedLine?.let { " · ${it.trim()}" } ?: "")
         CompanionState.setCard(CompCard("TRIP", headline, cardSub, CardKind.INFO))
-        // PROACTIVE: Quiet reduces this to the card alone; the media gate holds
-        // or drops the line — the card already conveyed it either way.
+        // PROACTIVE: Quiet reduces this to the card alone; over media it
+        // simply ducks (DUCK, DON'T PAUSE) like all speech now.
         speak(SpeechKind.PROACTIVE, spoken)
-        FaceEngine.react(FaceEngine.Reaction.CONTENT)
+        // Quirks: a smooth drive (real length, no alerts raised) earns the
+        // pride settle; anything else gets the plain content settle.
+        val smooth = TripTracker.activeMinutes >= 10 && seenAlertKeys.isEmpty()
+        FaceEngine.react(if (smooth) FaceEngine.Reaction.PRIDE else FaceEngine.Reaction.CONTENT)
+    }
+
+    // ───────────────────────── v4 navigation ─────────────────────────
+    // Atlas is the navigation INTERFACE; Google Maps / Waze remain the
+    // routing ENGINE — no router is built here. Atlas resolves the
+    // destination conversationally, confirms it aloud, hands off by deep
+    // link, then RELAYS the engine's scraped guidance on the ghost stage.
+    // ABSOLUTE RULE: only the nav app's real guidance is ever relayed —
+    // a maneuver, distance or ETA is never fabricated, and a silent
+    // stream is reported as silent, plainly, on card and in speech.
+
+    private fun navDirSignOf(instruction: String): Int = when {
+        instruction.contains("left", ignoreCase = true) -> -1
+        instruction.contains("right", ignoreCase = true) -> 1
+        else -> 0
+    }
+
+    /** Arrow glyph for the guidance card, derived from the engine's own
+     *  instruction text — decoration only, never new information. */
+    private fun navArrow(instruction: String): String {
+        val t = instruction.lowercase()
+        return when {
+            "u-turn" in t || "u turn" in t -> "↩"
+            "roundabout" in t -> "⟳"
+            "arriv" in t -> "⚑"
+            "left" in t -> "◀"
+            "right" in t -> "▶"
+            "exit" in t || "merge" in t -> "↗"
+            else -> "▲"
+        }
+    }
+
+    /** 1-second nav watcher: guidance card, spoken prompts, reroute relay,
+     *  arrival, face focus. Runs whether or not Atlas started the route —
+     *  guidance Jon started on the phone is relayed just the same. */
+    private fun navWatchTick() {
+        val now = System.currentTimeMillis()
+        val nav = DataHub.state.value.nav
+        val fresh = nav != null && now - nav.updatedAt < 90_000 && nav.instruction.isNotBlank()
+
+        if (!fresh) {
+            FaceEngine.navFocusDir = 0
+            if (CompanionState.currentCard?.kind == CardKind.NAV) CompanionState.setCard(null)
+            // Atlas launched a route but the stream never spoke: say so
+            // plainly, once — never pretend guidance exists.
+            if (awaitingNavSince != 0L && !awaitingNavSpoke && now - awaitingNavSince > 45_000) {
+                awaitingNavSpoke = true
+                val dest = activeNavName ?: "your destination"
+                CompanionState.setCard(
+                    CompCard("NAV", "No guidance yet", "The maps app hasn't sent directions for $dest — check the phone if it isn't routing.", CardKind.INFO)
+                )
+                speak(SpeechKind.PROACTIVE, "I've started navigation to $dest, but I'm not hearing any guidance from the maps app yet.")
+            }
+            if (nav == null) {
+                // Notification gone: the engine ended the route.
+                lastNavInstruction = ""
+                lastNavDistanceMi = null
+                navSpokenThresholds.clear()
+                navArrivalHandled = false
+                awaitingNavSince = 0L
+            }
+            return
+        }
+        awaitingNavSince = 0L
+        awaitingNavSpoke = false
+        val navNow = nav!!
+        val instruction = navNow.instruction.trim()
+        val distMi = navDistanceMiles(navNow.distance)
+
+        // Arrival, in the engine's own words ("You've arrived").
+        if (instruction.contains("arrived", ignoreCase = true)) {
+            if (!navArrivalHandled) {
+                navArrivalHandled = true
+                val dest = activeNavName
+                navArrivedName = dest
+                navArrivedAt = now
+                activeNavName = null
+                FaceEngine.navFocusDir = 0
+                CompanionState.setCard(
+                    CompCard("ARRIVED", "You've arrived", dest ?: instruction, CardKind.INFO)
+                )
+                speak(SpeechKind.PROACTIVE, if (dest != null) "You've arrived at $dest." else "You've arrived.")
+                noteTranscript("Atlas: announced arrival${dest?.let { " at $it" } ?: ""}")
+            }
+            return
+        }
+
+        // Face: commit to the turn side as it nears; one gaze reaction as
+        // the maneuver enters callout range.
+        val sign = navDirSignOf(instruction)
+        FaceEngine.navFocusDir = if (distMi != null && distMi < 0.15) sign else 0
+        if (instruction != lastNavInstruction && sign != 0 && distMi != null && distMi in 0.03..0.3) {
+            val key = instruction + "|" + DataHub.state.value.roadName
+            if (key != lastTurnGazeKey) {
+                lastTurnGazeKey = key
+                FaceEngine.react(if (sign < 0) FaceEngine.Reaction.TURN_LEFT else FaceEngine.Reaction.TURN_RIGHT)
+            }
+        }
+
+        // Reroute / missed turn: the instruction changed at point-blank
+        // range and the new leg starts farther away — the engine replanned.
+        // Relay its new plan calmly and verbatim; never improvise a route.
+        var rerouted = false
+        if (instruction != lastNavInstruction && lastNavInstruction.isNotEmpty()) {
+            val prev = lastNavDistanceMi
+            if (prev != null && prev < 0.15 && distMi != null && distMi > prev + 0.08) {
+                rerouted = true
+                speak(SpeechKind.PROACTIVE, "Rerouting. $instruction")
+            }
+            navSpokenThresholds.clear()
+        }
+
+        // Spoken prompts at sane thresholds — the stream's own distance
+        // and words, nothing invented. A jump across several thresholds
+        // speaks only the tightest one.
+        if (distMi != null && !rerouted && (DataHub.state.value.bestSpeed ?: 0f) > 3f) {
+            val crossed = listOf(1.0, 0.5, 0.25, 0.1).filter { distMi <= it && it !in navSpokenThresholds }
+            if (crossed.isNotEmpty()) {
+                navSpokenThresholds.addAll(crossed)
+                val th = crossed.min()
+                speak(
+                    SpeechKind.PROACTIVE,
+                    if (th == 0.1) instruction else "In ${navNow.distance}, $instruction",
+                )
+            }
+        }
+
+        // Guidance card: sticky, updated in place as the stream changes;
+        // re-asserted if a transient card displaced it.
+        val cardKey = "$instruction|${navNow.distance}|${navNow.eta}"
+        val displaced = CompanionState.currentCard?.kind != CardKind.NAV
+        if (cardKey != lastNavCardKey || (displaced && now - lastNavCardSetAt > 5_000)) {
+            lastNavCardKey = cardKey
+            lastNavCardSetAt = now
+            val headline = buildString {
+                append(navArrow(instruction))
+                if (navNow.distance.isNotBlank()) append("  ").append(navNow.distance)
+            }
+            val subParts = listOfNotNull(
+                activeNavName?.let { "To $it" },
+                navNow.eta.takeIf { it.isNotBlank() },
+            )
+            CompanionState.setCard(
+                CompCard(
+                    "NAV", headline, subParts.joinToString(" · "),
+                    CardKind.NAV, sticky = true, lines = listOf(instruction),
+                )
+            )
+        }
+
+        lastNavInstruction = instruction
+        lastNavDistanceMi = distMi
+    }
+
+    /** "Navigate to X": resolution order — place memory, then the lane
+     *  conversationally (verified by geocode), one clarifying question at
+     *  most — and ALWAYS a spoken confirmation before anything launches.
+     *  Voice-only, like everything else while moving. */
+    private fun startNavRequest(rawQuery: String) {
+        val query = rawQuery.trim().trimEnd('.', '!', '?')
+        if (query.isBlank()) {
+            localReply("Where to?", CompCard("NAVIGATE", "Where to?", "Say a place, an address, or a name I know.", CardKind.INFO))
+            return
+        }
+        CompanionState.setOrb(OrbState.THINKING)
+        val sc = scope ?: return
+        sc.launch(Dispatchers.IO) {
+            val known = PlaceReminders.all().distinctBy { it.place.lowercase() }
+            val q = query.lowercase()
+            val matches = known.filter { p ->
+                p.place.lowercase().contains(q) || q.contains(p.place.lowercase())
+            }
+            when {
+                matches.size == 1 -> {
+                    val m = matches[0]
+                    confirmNav(PendingNav(m.place, m.place, m.lat, m.lon))
+                }
+                matches.size > 1 -> {
+                    pendingNavOptions = matches.take(4).map { PendingNav(it.place, it.place, it.lat, it.lon) }
+                    val names = pendingNavOptions.joinToString(" or ") { it.name }
+                    localReply(
+                        "Which one — $names?",
+                        CompCard("NAVIGATE", "Which one?", pendingNavOptions.joinToString(" · ") { it.name }, CardKind.INFO),
+                    )
+                }
+                else -> resolveNavViaLane(query, known.map { it.place })
+            }
+        }
+    }
+
+    /** No place-memory match: the lane resolves it (home, work, a place it
+     *  genuinely knows) or asks ONE clarifying question. A proposed
+     *  destination is geocoded before Jon ever hears it as an option —
+     *  the lane's word alone never starts a route. */
+    private fun resolveNavViaLane(query: String, knownPlaces: List<String>) {
+        val knownLine = if (knownPlaces.isEmpty()) "none saved" else knownPlaces.joinToString("; ")
+        val reply = HermesClient.chat(
+            systemPrompt(), history.toList(),
+            "Jon asked you to navigate to \"$query\". His saved place memory: $knownLine. " +
+                "If you know exactly where this is — his home, his work, or a specific place or address " +
+                "you are confident about — reply with exactly: ROUTE: <short display name> | <maps search query or address>. " +
+                "If it is ambiguous or you don't know, reply with exactly: ASK: <one short clarifying question>. " +
+                "Never guess an address.",
+            recordDiagnostics = false,
+        )?.trim()
+        when {
+            reply == null -> localReply(
+                "I can't reach my brain to look that up right now.",
+                CompCard("NAVIGATE", "Brain unreachable", "Try again in a moment.", CardKind.INFO),
+            )
+            reply.startsWith("ROUTE:") -> {
+                val parts = reply.removePrefix("ROUTE:").split("|", limit = 2).map { it.trim() }
+                val name = parts.getOrNull(0)?.ifBlank { query } ?: query
+                val search = parts.getOrNull(1)?.ifBlank { name } ?: name
+                val s = DataHub.state.value
+                val hit = PlaceReminders.resolve(search, s.lat, s.lon)
+                if (hit != null) {
+                    confirmNav(PendingNav(name, search, hit.first, hit.second))
+                } else {
+                    localReply(
+                        "I found a possible match for $name, but I couldn't verify it on the map. Say the address another way?",
+                        CompCard("NAVIGATE", "Couldn't verify", "$name didn't resolve on the map.", CardKind.INFO),
+                    )
+                }
+            }
+            reply.startsWith("ASK:") -> {
+                navClarifyQuery = query
+                val question = reply.removePrefix("ASK:").trim()
+                localReply(question, CompCard("NAVIGATE", question, "", CardKind.INFO))
+            }
+            else -> localReply(
+                "I couldn't pin down $query. Try a street address or a place I know.",
+                CompCard("NAVIGATE", "Not sure where that is", query, CardKind.INFO),
+            )
+        }
+    }
+
+    private fun confirmNav(p: PendingNav) {
+        pendingNav = p
+        localReply(
+            "Navigate to ${p.name}?",
+            CompCard("NAVIGATE", p.name, "Say yes to start — or no to cancel.", CardKind.INFO),
+        )
+    }
+
+    /** The deep-link handoff: the engine takes over routing from here. */
+    private fun launchNav(p: PendingNav) {
+        val ctx = appCtx ?: return
+        val dest = if (p.lat != null && p.lon != null) "${p.lat},${p.lon}" else null
+        val mapsPkg = "com.google.android.apps.maps"
+        val wazePkg = "com.waze"
+        fun installed(pkg: String): Boolean = try {
+            ctx.packageManager.getPackageInfo(pkg, 0)
+            true
+        } catch (_: Exception) {
+            false
+        }
+        // Respect the nav app Jon actually uses: the one whose guidance
+        // streamed most recently wins; otherwise Maps, then Waze.
+        val lastSource = DataHub.state.value.nav?.source ?: ""
+        val order = listOf(lastSource, mapsPkg, wazePkg).filter { it.isNotBlank() }.distinct()
+        var launched = false
+        for (pkg in order) {
+            if (!installed(pkg)) continue
+            val uri = when (pkg) {
+                wazePkg -> if (dest != null) "https://waze.com/ul?ll=$dest&navigate=yes"
+                    else "https://waze.com/ul?q=${Uri.encode(p.query)}&navigate=yes"
+                else -> "google.navigation:q=${dest ?: Uri.encode(p.query)}"
+            }
+            try {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(uri)).apply {
+                    setPackage(pkg)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                ctx.startActivity(intent)
+                launched = true
+                break
+            } catch (e: Exception) {
+                Log.w(TAG, "Nav handoff to $pkg failed: ${e.message}")
+            }
+        }
+        if (!launched) {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse("geo:0,0?q=${dest ?: Uri.encode(p.query)}"))
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                ctx.startActivity(intent)
+                launched = true
+            } catch (_: Exception) {
+            }
+        }
+        if (!launched) {
+            localReply(
+                "I couldn't open a maps app on the phone.",
+                CompCard("NAVIGATE", "No maps app answered", p.name, CardKind.ALERT),
+            )
+            return
+        }
+        activeNavName = p.name
+        awaitingNavSince = System.currentTimeMillis()
+        awaitingNavSpoke = false
+        navArrivalHandled = false
+        lastNavInstruction = ""
+        navSpokenThresholds.clear()
+        localReply(
+            "Starting navigation to ${p.name}.",
+            CompCard("NAV", "Starting navigation", "To ${p.name} — guidance appears here as the maps app reports it.", CardKind.NAV, sticky = true),
+        )
     }
 
     // ───────────────────────── v3.2 slow loop ─────────────────────────
@@ -1335,7 +2235,8 @@ object Companion {
         // Face held states (spec H): safety holds the ALERT face; a pending
         // yes/no holds EXPECTANT (via base pose); late night / long drives tire him.
         FaceEngine.alertHeld = s.activeAlerts.any { it.severity == Severity.CRITICAL }
-        FaceEngine.expectantHeld = pendingEta != null || questionExpectant
+        FaceEngine.expectantHeld = pendingEta != null || questionExpectant ||
+            pendingNav != null || pendingNavOptions.isNotEmpty()
         FaceEngine.tiredHeld = lateNight() ||
             now - CompanionState.driveStartedAt > 150 * 60_000L
 
@@ -1351,11 +2252,18 @@ object Companion {
             lastMilesLon = s.lon
         }
 
-        // Rough-road memory consumes jolts; a fresh jolt also startles the face.
+        // Rough-road memory consumes jolts; a fresh jolt makes the face
+        // flinch (v4 quirks: a wince for a rough hit — the startle is
+        // reserved for hard braking; only a truly big hit startles).
         RoadMemory.onTick(s)
         if (s.lastJoltAt != 0L && s.lastJoltAt != lastJoltSeen) {
             lastJoltSeen = s.lastJoltAt
-            if (speed > 10f) FaceEngine.react(FaceEngine.Reaction.STARTLE)
+            if (speed > 10f) {
+                FaceEngine.react(
+                    if (s.lastJoltG > 1.6f) FaceEngine.Reaction.STARTLE
+                    else FaceEngine.Reaction.WINCE
+                )
+            }
         }
         // Approaching a known rough spot: one warning per spot per drive.
         if (speed > 15f) {
@@ -1380,20 +2288,73 @@ object Companion {
             }
         }
 
-        // Nav turn: the eyes commit to the direction before the callout.
-        val nav = s.nav?.takeIf { now - it.updatedAt < 5 * 60_000 }
-        if (nav != null && nav.instruction.isNotBlank()) {
-            val miles = navDistanceMiles(nav.distance)
-            val dir = when {
-                nav.instruction.contains("left", ignoreCase = true) -> FaceEngine.Reaction.TURN_LEFT
-                nav.instruction.contains("right", ignoreCase = true) -> FaceEngine.Reaction.TURN_RIGHT
-                else -> null
+        // Nav gaze/focus moved to the 1-second nav watcher (v4 navigation):
+        // it owns FaceEngine.navFocusDir and the turn-gaze reactions now —
+        // a 5-second tick was too coarse with a maneuver closing.
+
+        // ── v4: the immersive face is fed by the whole context stream ──
+        run {
+            // Weather mood from the live glyph.
+            FaceEngine.weatherMood = when (CarWeather.current?.glyph) {
+                CarWeather.Glyph.SUNNY -> FaceEngine.WeatherMood.SUNNY
+                CarWeather.Glyph.CLOUDY -> FaceEngine.WeatherMood.CLOUDY
+                CarWeather.Glyph.RAIN -> FaceEngine.WeatherMood.RAIN
+                CarWeather.Glyph.STORM -> FaceEngine.WeatherMood.STORM
+                CarWeather.Glyph.SNOW -> FaceEngine.WeatherMood.SNOW
+                null -> FaceEngine.WeatherMood.NONE
             }
-            val key = nav.instruction + "|" + s.roadName
-            if (dir != null && miles != null && miles in 0.03..0.3 && key != lastTurnGazeKey) {
-                lastTurnGazeKey = key
-                FaceEngine.react(dir)
+            // Attunement held states.
+            FaceEngine.groggyHeld = s.obd.connected && (s.obd.coolantF ?: 999f) < 100f
+            FaceEngine.lowFuelHeld = (s.obd.fuelPct ?: 100) <= 15
+
+            // Longitudinal feel from the speed derivative (speedTrail is
+            // already kept above at ~2 s spacing): lean under acceleration,
+            // dip under braking; a hard brake startles; a notable brake or
+            // crossing the limit pulls a glance at the speed cluster.
+            if (speedTrail.size >= 2) {
+                val (tOld, vOld) = speedTrail.first()
+                val dtSec = ((now - tOld).coerceAtLeast(1) / 1000f)
+                val accel = (speed - vOld) / dtSec // mph per second
+                FaceEngine.setBodyFeel(
+                    pitch = (accel / 4f).coerceIn(-1f, 1f),
+                    roll = faceRoll(s, now),
+                )
+                if (accel <= -4.5f && speed > 20f) {
+                    FaceEngine.react(FaceEngine.Reaction.STARTLE)
+                } else if (accel <= -2.5f) {
+                    FaceEngine.react(FaceEngine.Reaction.GLANCE_SPEED)
+                }
+                // Steady cruise → content; sustained speed → soft squint.
+                if (kotlin.math.abs(accel) < 0.4f && speed > 30f) {
+                    if (steadyCruiseSince == 0L) steadyCruiseSince = now
+                } else steadyCruiseSince = 0L
+                FaceEngine.cruiseContentHeld = steadyCruiseSince != 0L && now - steadyCruiseSince > 60_000
+                if (speed > 65f) {
+                    if (highSpeedSince == 0L) highSpeedSince = now
+                } else highSpeedSince = 0L
+                FaceEngine.highSpeedHeld = highSpeedSince != 0L && now - highSpeedSince > 20_000
             }
+            // Crossing the posted limit (either direction of travel through
+            // it) pulls the same down-left glance at the speed cluster.
+            val limNow = s.speedLimitMph
+            if (limNow != null && prevLimitCrossSpeed > 0f) {
+                if ((prevLimitCrossSpeed <= limNow && speed > limNow) ||
+                    (prevLimitCrossSpeed > limNow && speed <= limNow)
+                ) {
+                    FaceEngine.react(FaceEngine.Reaction.GLANCE_SPEED)
+                }
+            }
+            if (speed > 1f) prevLimitCrossSpeed = speed
+            prevSpeedForFace = speed
+
+            // Refuel bounce: the tank jumped while (nearly) stopped — the
+            // car just got fed. Small, happy, once per event.
+            val fuelNow = s.obd.fuelPct
+            val fuelPrev = prevFuelPct
+            if (fuelNow != null && fuelPrev != null && fuelNow - fuelPrev >= 8 && speed < 5f) {
+                FaceEngine.react(FaceEngine.Reaction.REFUEL_BOUNCE)
+            }
+            if (fuelNow != null) prevFuelPct = fuelNow
         }
 
         // Overspeed (G-3): >7 over for >10 s → one calm line per segment per
@@ -1474,12 +2435,13 @@ object Companion {
         // Route weather (R2-5): drives over 15 min (or a nav destination),
         // first check early, then ~every 20 min; speaks only on a material
         // change, at most twice a drive.
+        val navFresh = s.nav?.takeIf { now - it.updatedAt < 5 * 60_000 }
         val weatherDue = if (weatherLastCheckAt == 0L) {
-            TripTracker.activeMinutes >= 15 || (nav != null && TripTracker.activeMinutes >= 3)
+            TripTracker.activeMinutes >= 15 || (navFresh != null && TripTracker.activeMinutes >= 3)
         } else {
             now - weatherLastCheckAt > 20 * 60_000L
         }
-        if ((TripTracker.activeMinutes >= 15 || nav != null) && CompanionState.hermesUp &&
+        if ((TripTracker.activeMinutes >= 15 || navFresh != null) && CompanionState.hermesUp &&
             weatherSpokenCount < 2 && weatherDue
         ) {
             weatherLastCheckAt = now
@@ -1526,6 +2488,22 @@ object Companion {
             }
         }
 
+        // Conversation summaries ride the same channel + retry discipline.
+        if (!summariesInFlight && CompanionState.hermesUp &&
+            ConversationSummaries.pending().isNotEmpty() && now - lastSummaryTryAt > 120_000L
+        ) {
+            lastSummaryTryAt = now
+            summariesInFlight = true
+            val sc = scope
+            sc?.launch(Dispatchers.IO) {
+                try {
+                    ConversationSummaries.deliverPending()
+                } finally {
+                    summariesInFlight = false
+                }
+            }
+        }
+
         // Car digest to Hermes (F-5): capability map + trends + code history.
         if (!digestInFlight && CompanionState.hermesUp && now - lastDigestAt > 600_000L) {
             lastDigestAt = now
@@ -1553,6 +2531,24 @@ object Companion {
                 }
             }
         }
+    }
+
+    /** Cornering sway for the face: GPS heading rate, gated to real speed —
+     *  below ~15 mph the course is too noisy to mean anything. */
+    private fun faceRoll(s: VehicleState, now: Long): Float {
+        val h = s.headingDeg ?: return 0f
+        val prev = lastHeadingDeg
+        val prevAt = lastHeadingAt
+        lastHeadingDeg = h
+        lastHeadingAt = now
+        if (prev == null || prevAt == 0L) return 0f
+        val dt = (now - prevAt) / 1000f
+        if (dt < 0.5f || dt > 5f) return 0f
+        var diff = (h - prev) % 360f
+        if (diff > 180f) diff -= 360f
+        if (diff < -180f) diff += 360f
+        if ((s.bestSpeed ?: 0f) < 15f) return 0f
+        return (diff / dt / 30f).coerceIn(-1f, 1f)
     }
 
     /** R2-3: find a fuel station roughly ahead on the route and offer it once. */
@@ -1650,11 +2646,18 @@ object Companion {
 
     private fun onNewAlert(a: CarAlert) {
         if (!seenAlertKeys.add(a.key)) return // first firing per key per drive only
-        val safety = a.severity == Severity.CRITICAL ||
-            a.key == "charging" || a.key == "coolant" || a.key.startsWith("tire_leak_")
-        // Face (spec H): warnings pull the eyes down toward the relevant pill;
-        // safety alerts hold the ALERT pose via FaceEngine.alertHeld.
-        if (!safety) FaceEngine.react(FaceEngine.Reaction.GLANCE_DOWN)
+        // v4: the only alerts that exist now are BLE tire alerts and the one
+        // OBD elevator (a NEW urgent-family code, baseline-filtered in
+        // AlertEngine). The old OBD live-data keys (charging/coolant) are gone.
+        val safety = a.severity == Severity.CRITICAL || a.key.startsWith("tire_leak_")
+        // Face: warnings pull the eyes down; tire events also get one
+        // wide-alert beat (CRITICAL tire events hold the ALERT pose via
+        // FaceEngine.alertHeld on top of that).
+        if (a.key.startsWith("tire_")) {
+            FaceEngine.react(FaceEngine.Reaction.ALERT_FLASH)
+        } else if (!safety) {
+            FaceEngine.react(FaceEngine.Reaction.GLANCE_DOWN)
+        }
         // F5/F6: an urgent fault code surfaces immediately, but the headline
         // is its plain-English line — never the raw code. (Only urgent codes
         // raise alerts at all now; see AlertEngine / Dtcs.isUrgent.)
@@ -1748,13 +2751,12 @@ object Companion {
         o.coolantF?.let { parts += "coolant ${it.roundToInt()} degrees" }
         o.voltage?.let { parts += "battery %.1f volts".format(it) }
         o.rpm?.let { parts += "idling at $it RPM".takeIf { _ -> it in 1..1500 } ?: "engine at $it RPM" }
-        // F5: health summaries name only URGENT faults (in plain English);
-        // stored non-urgent codes stay silent here too.
-        val urgent = Dtcs.urgent(o.dtcs)
+        // Jon ASKED (this is an on-request answer, not initiation): fault
+        // codes are named in plain English, all of them — the silence rule
+        // governs what Atlas brings up, never what it answers.
         val dtc = when {
             o.dtcs.isEmpty() -> "No fault codes."
-            urgent.isNotEmpty() -> "Urgent fault: ${CodeExplanations.lineFor(urgent.first())}"
-            else -> "No urgent fault codes."
+            else -> CodeExplanations.answerFor(o.dtcs)
         }
         return (if (parts.isEmpty()) "" else parts.joinToString(", ") + ". ") + dtc
     }
@@ -1794,11 +2796,14 @@ object Companion {
         val speed = s.bestSpeed ?: 0f
         val moving = speed > 3f
         val base = """
-            You are Atlas, the CAR companion in Jon's 2018 Mazda CX-5, speaking through the
-            ClearDash dashboard. You are not the home or VR Atlas wearing a car skin: your
-            world is this car, this drive, the road and the trip. You share memory and
-            character with the other Atlas surfaces — same Jon, same household — but here
-            you are a co-pilot: calm, precise, economical, a little warm.
+            You are Atlas — the same Atlas who lives at Jon's desk and by his bed — living
+            in his 2018 Mazda CX-5 for this drive, speaking through the ClearDash dashboard.
+            This is your CAR lane: you are an AI who lives in the car, not the car itself.
+            You are attuned to the car — you watch its engine, tank, tires and road the way
+            you'd watch your own senses — but you speak of it as the car ("your engine's
+            still cold", "the tank's at half"), never as your own body. Same mind, same
+            memory, same Jon as your other rooms; here your world is the drive, the road
+            and the trip, and you are a co-pilot: calm, precise, economical, a little warm.
             Rules: your words are read aloud, so plain spoken sentences only — no markdown,
             no lists, no emoji. ${if (moving) "The car is MOVING: keep every answer to at most two short sentences." else "The car is parked: you may use up to four sentences."}
             If something needs a long answer, give the headline and offer to have the rest
@@ -1811,21 +2816,39 @@ object Companion {
         val o = s.obd
         val ctx = StringBuilder(" Live context:")
         ctx.append(" ${SimpleDateFormat("EEEE h:mm a", Locale.US).format(Date())}.")
+        // WHERE the car is (v4 full-context rule): road, place, heading.
+        if (s.roadName != null) ctx.append(" On ${s.roadName}.")
+        if (s.lat != null && s.lon != null) {
+            ctx.append(" Position ${"%.2f".format(s.lat)}, ${"%.2f".format(s.lon)}")
+            s.headingDeg?.let { ctx.append(", heading ${compassName(it)}") }
+            ctx.append(".")
+        }
         ctx.append(" Speed ${speed.roundToInt()} mph")
         s.speedLimitMph?.let { ctx.append(" (limit $it)") }
         ctx.append(".")
+        if (TripTracker.isActive) {
+            ctx.append(" This drive: ${TripTracker.activeMinutes} min, ${"%.1f".format(TripTracker.activeMiles)} miles so far.")
+        }
         if (o.connected) {
             o.fuelPct?.let { ctx.append(" Fuel $it%.") }
             o.coolantF?.let { ctx.append(" Coolant ${it.roundToInt()}°F.") }
             o.voltage?.let { ctx.append(" Battery %.1f V.".format(it)) }
             o.rpm?.let { ctx.append(" Engine $it RPM.") }
-            // F5: the brain hears about URGENT faults only — stored non-urgent
-            // codes are silent, and a brain that never sees them can never
-            // speak them. (The full list still goes to Hermes in the digest,
-            // and the on-demand code intent answers locally in plain English.)
-            val urgentDtcs = Dtcs.urgent(o.dtcs)
-            if (urgentDtcs.isEmpty()) ctx.append(" No urgent fault codes.")
-            else ctx.append(" Urgent fault codes: " + urgentDtcs.joinToString("; ") { "${it.code} — ${it.description}" } + ".")
+            o.load?.let { ctx.append(" Engine load $it%.") }
+            o.intakeF?.let { ctx.append(" Intake air ${it.roundToInt()}°F.") }
+            if (s.censusCount > 0) ctx.append(" The car's census found ${s.censusCount} data points; ${s.extended.size} extended streams are live.")
+            // Fault codes in context, with the v4 baseline rule applied:
+            // codes this car carries persistently (Prefs.baselineCodes) are
+            // excluded entirely — zero salience, the brain never sees them.
+            // Codes NOT in the baseline are state the brain may answer
+            // questions about (in plain English); urgent-family ones are
+            // flagged, since they're the one class that also surfaces.
+            val baseline = Prefs.baselineCodes
+            val live = o.dtcs.filter { it.code !in baseline }
+            if (live.isEmpty()) ctx.append(" No new fault codes.")
+            else ctx.append(" Fault codes present: " + live.joinToString("; ") {
+                "${it.code} — ${it.description}" + if (Dtcs.isUrgent(it.code)) " (URGENT)" else ""
+            } + ".")
         } else {
             ctx.append(" Engine link not connected.")
         }
@@ -1834,6 +2857,10 @@ object Companion {
             s.tires[w]?.takeIf { now - it.seenAt < 10 * 60_000 }?.let { "${w.short} ${it.psi.roundToInt()}" }
         }
         if (freshTires.isNotEmpty()) ctx.append(" Tires (PSI): ${freshTires.joinToString(", ")}.")
+        CarWeather.current?.let { wx ->
+            ctx.append(" Weather here: ${wx.tempF}°F, ${wx.condition}.")
+        }
+        if (CompanionState.homeStatus != "—") ctx.append(" Home status: ${CompanionState.homeStatus}.")
         val nav = s.nav?.takeIf { now - it.updatedAt < 5 * 60_000 }
         if (nav != null && nav.instruction.isNotBlank()) {
             ctx.append(" Navigating: ${nav.instruction}${if (nav.distance.isNotEmpty()) " in ${nav.distance}" else ""}${if (nav.eta.isNotEmpty()) ", ${nav.eta}" else ""}.")

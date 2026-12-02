@@ -57,7 +57,7 @@ class NavListenerService : NotificationListenerService() {
         }
         val icon = loadIcon(n)
         DataHub.update {
-            it.copy(nav = NavInfo(distance, instruction, sub, icon, System.currentTimeMillis()))
+            it.copy(nav = NavInfo(distance, instruction, sub, icon, System.currentTimeMillis(), sbn.packageName))
         }
     }
 

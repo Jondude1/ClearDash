@@ -761,96 +761,97 @@ class DashRenderer {
     private val GOLD = Color.parseColor("#F2C14E")
     private val dateShort = SimpleDateFormat("EEE, MMM d", Locale.US)
 
+    /**
+     * v4 — THE GHOST STAGE (Jon, 2026-12-02): the car version of the Desk /
+     * Home Ghost stage. Pure black; the RoboEyes BARE at center-left (no pod,
+     * no ring, no pill strip); permanent furniture — clock top-left with the
+     * date under it, weather (glyph + temp) top-right, speed SMALL at the
+     * lower-left with its limit chip; ONE ghost card at a time in the side
+     * zone right of the face; the weather render floats above the eyes while
+     * a weather card is up (the ghosts' Above-Eyes zone); the Atlas state
+     * pill retires to the bottom-right corner.
+     */
     private fun drawCompanion(c: Canvas, a: RectF, s: VehicleState) {
         val now = System.currentTimeMillis()
         val pad = 4.5f * u
-        val header = RectF(a.left + pad, a.top + 0.8f * u, a.right - pad, a.top + 12.8f * u)
-        val strip = RectF(a.left + pad, a.bottom - 19f * u, a.right - pad, a.bottom - 1f * u)
-        val mid = RectF(a.left, header.bottom, a.right, strip.top - 1f * u)
+        // The ghost stage is a void: pure black, no gradient.
+        fill.color = Color.BLACK
+        c.drawRect(a, fill)
 
+        val header = RectF(a.left + pad, a.top + 0.6f * u, a.right - pad, a.top + 12.6f * u)
         drawCompanionHeader(c, header, s)
 
-        // The face (spec H), left of center, standing alone — no orbit ring
-        // and no gauge arc around it (Jon's rulings, 2026-11-29/30). HOME
-        // status lives in a pill under the header.
-        val cx = a.left + a.width() * 0.27f
-        val cy = mid.centerY()
-        val orbR = min(mid.height() * 0.335f, a.width() * 0.17f)
+        // The face, bare — left of center so the side card zone has its room.
+        val cx = a.left + a.width() * 0.30f
+        val cy = a.top + a.height() * 0.55f
+        val orbR = min(a.height() * 0.30f, a.width() * 0.155f)
         val state = CompanionState.orbState
         face.draw(c, cx, cy, orbR, now)
 
-        // HOME status pill, tucked under the header at the left
-        run {
-            val label = "HOME · ${CompanionState.homeStatus}"
-            text.typeface = medium
-            text.textSize = 2.6f * u
-            text.letterSpacing = 0.12f
-            val w = text.measureText(label) + 4.4f * u
-            val top = header.bottom + 0.6f * u
-            r.set(a.left + pad, top, a.left + pad + w, top + 5.2f * u)
-            fill.color = Color.argb(200, 13, 14, 16)
-            c.drawRoundRect(r, 2.6f * u, 2.6f * u, fill)
-            text.color = if (CompanionState.homeStatus != "—") Pal.TEXT2 else Pal.SILVER
-            c.drawText(label, a.left + pad + 2.2f * u, top + 3.6f * u, text)
-            text.letterSpacing = 0f
+        // Above-Eyes render zone: while a weather card is up, the glyph and
+        // the big temperature float above the face (Desk/Bedside grammar).
+        val card = CompanionState.currentCard
+        if (card != null && card.kind == CardKind.WEATHER && CompanionState.weatherTempF != null) {
+            val glyph = CompanionState.weatherGlyph
+            val temp = CompanionState.weatherTempF!!
+            val ry = cy - orbR * 1.85f
+            drawWeatherGlyph(c, cx - 9.5f * u, ry, 4.6f * u, glyph)
+            text.typeface = thin
+            text.textSize = 10.5f * u
+            text.color = Pal.TEXT
+            c.drawText("$temp°", cx - 3.5f * u, ry + 3.6f * u, text)
         }
 
-        // No gauge ring around the face (Jon's ruling, 2026-11-30): speed is
-        // carried by the digits + limit chip below; Dash/Gauges keep their arcs.
+        // Speed: SMALL, lower-left, with the little road-sign limit chip.
         val speed = shownSpeed
         val limit = s.speedLimitMph
-
-        // speed digits below-left of the face + the road-sign limit chip (G-2)
         val shown = if (s.bestSpeed == null) "––" else speed.roundToInt().toString()
+        val speedBase = a.bottom - 3.2f * u
         text.typeface = condensed
-        text.textSize = 11.5f * u
+        text.textSize = 6.6f * u
         text.color = if (limit != null && speed > limit + 9) Pal.ALARM else Pal.TEXT
-        val speedX = cx - orbR * 1.30f
-        val speedBase = min(cy + orbR * 1.68f, strip.top - 1.2f * u)
-        c.drawText(shown, speedX, speedBase, text)
+        c.drawText(shown, a.left + pad, speedBase, text)
         val numW = text.measureText(shown)
         text.typeface = medium
-        text.textSize = 3.0f * u
-        text.letterSpacing = 0.3f
+        text.textSize = 2.2f * u
+        text.letterSpacing = 0.28f
         text.color = Pal.TEXT2
         val mphW = text.measureText("MPH")
-        c.drawText("MPH", speedX + numW + 1.6f * u, speedBase, text)
+        c.drawText("MPH", a.left + pad + numW + 1.4f * u, speedBase, text)
         text.letterSpacing = 0f
-        if (limit != null) drawLimitChip(c, speedX + numW + 1.6f * u + mphW + 3f * u, speedBase, limit)
+        if (limit != null) {
+            drawLimitChip(c, a.left + pad + numW + 1.4f * u + mphW + 2.4f * u, speedBase, limit, scale = 0.72f)
+        }
 
-        // right column: announcement card over conversation card
-        val rx = cx + orbR * 1.52f + 3f * u
-        val cardW = a.right - pad - rx
-        if (cardW > 34f * u) {
-            val annH = mid.height() * 0.50f
-            val ann = RectF(rx, mid.top + 0.5f * u, a.right - pad, mid.top + 0.5f * u + annH)
-            val conv = RectF(rx, ann.bottom + 2.5f * u, a.right - pad, mid.bottom)
-            drawAnnouncementCard(c, ann, now)
-            drawConversationCard(c, conv)
-            // Listening: everything but the orb and the conversation dims down
+        // The state pill, retired to the bottom-right corner.
+        drawStatePill(c, a.right - pad, a.bottom - 4.4f * u)
+
+        // Side card zone: ONE ghost card at a time, right of the face.
+        val cardX = cx + orbR * 1.52f + 3f * u
+        if (a.right - pad - cardX > 34f * u) {
+            val zone = RectF(cardX, a.top + a.height() * 0.19f, a.right - pad, a.top + a.height() * 0.81f)
+            drawGhostCard(c, zone, now)
+            // Listening: everything but the face and the card dims down.
             if (state == OrbState.LISTENING) {
                 fill.color = withAlpha(Color.BLACK, 135)
                 c.drawRect(header, fill)
-                c.drawRect(ann, fill)
-                c.drawRect(strip, fill)
+                c.drawRect(RectF(a.left, a.bottom - 12f * u, a.left + 34f * u, a.bottom), fill)
             }
         }
-
-        drawCompanionStrip(c, strip, s)
     }
 
     private fun drawCompanionHeader(c: Canvas, b: RectF, s: VehicleState) {
         val now = Date()
-        val cy = b.centerY()
+        text.textAlign = Paint.Align.LEFT
+        // Clock top-left, date under it (mockup furniture).
         text.typeface = bold
-        text.textSize = 6.2f * u
+        text.textSize = 5.8f * u
         text.color = Pal.TEXT
         val t = clock.format(now)
-        c.drawText(t, b.left, cy + text.textSize * 0.34f, text)
-        val tw = text.measureText(t)
+        c.drawText(t, b.left, b.top + 6.4f * u, text)
         val hour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY)
         val daypart = when (hour) { in 5..11 -> "MORNING"; in 12..16 -> "AFTERNOON"; else -> "EVENING" }
-        caps(c, "${dateShort.format(now)} · $daypart", b.left + tw + 2.6f * u, cy + 1.1f * u, 44f * u, Pal.TEXT2, 2.7f)
+        caps(c, "${dateShort.format(now)} · $daypart", b.left + 0.2f * u, b.top + 10.8f * u, 44f * u, Pal.TEXT2, 2.4f)
 
         // center: the next turn, or the road we're on
         val nav = s.nav?.takeIf { System.currentTimeMillis() - it.updatedAt < 5 * 60_000 }
@@ -858,165 +859,249 @@ class DashRenderer {
         when {
             nav != null && nav.instruction.isNotBlank() -> {
                 text.typeface = medium
-                text.textSize = 3.6f * u
+                text.textSize = 3.4f * u
                 text.color = Pal.TEXT
                 val line = if (nav.distance.isNotEmpty()) "Next · ${nav.instruction} · ${nav.distance}" else "Next · ${nav.instruction}"
-                c.drawText(fit(line, b.width() * 0.42f), b.centerX(), cy + text.textSize * 0.36f, text)
+                c.drawText(fit(line, b.width() * 0.40f), b.centerX(), b.top + 6.6f * u, text)
             }
-            s.roadName != null -> caps(c, s.roadName!!.uppercase(), b.centerX(), cy + 1.1f * u, b.width() * 0.4f, Pal.TEXT2, 2.9f)
+            s.roadName != null -> caps(c, s.roadName!!.uppercase(), b.centerX(), b.top + 6.8f * u, b.width() * 0.4f, Pal.TEXT2, 2.8f)
         }
         text.textAlign = Paint.Align.LEFT
 
-        drawStatePill(c, b.right, cy)
-    }
-
-    private fun drawAnnouncementCard(c: Canvas, b: RectF, now: Long) {
-        var card = CompanionState.currentCard
-        // Face card reactions (spec H): a NEW card pulls the eyes toward it
-        // (cards live right of the face) with curiosity asymmetry; a card that
-        // ages out unanswered earns one soft shrug per drive at most.
-        if (card != null && card !== lastSeenCard) {
-            lastSeenCard = card
-            FaceEngine.react(FaceEngine.Reaction.CARD_GLANCE)
-        }
-        // non-sticky cards age out back to the resting hint card
-        if (card != null && !card.sticky && now - card.at > 25_000) {
-            if (lastSeenCard === card) {
-                lastSeenCard = null
-                FaceEngine.react(FaceEngine.Reaction.SHRUG)
+        // Weather furniture, top-right: glyph + temperature, condition under.
+        // Honest blank: no snapshot, no furniture.
+        val temp = CompanionState.weatherTempF
+        if (temp != null) {
+            text.typeface = bold
+            text.textSize = 5.8f * u
+            text.color = Pal.TEXT
+            val tempText = "$temp°"
+            val tw = text.measureText(tempText)
+            c.drawText(tempText, b.right - tw, b.top + 6.4f * u, text)
+            drawWeatherGlyph(c, b.right - tw - 5.6f * u, b.top + 4.2f * u, 3.1f * u, CompanionState.weatherGlyph)
+            val cond = CompanionState.weatherCondition
+            if (cond.isNotBlank()) {
+                text.textAlign = Paint.Align.RIGHT
+                caps(c, cond.uppercase(), b.right, b.top + 10.8f * u, 30f * u, Pal.TEXT2, 2.4f)
+                text.textAlign = Paint.Align.LEFT
             }
-            card = null
-        }
-        val border = when (card?.kind) {
-            CardKind.ALERT -> Pal.ALARM
-            else -> GOLD
-        }
-        fill.color = Color.argb(232, 13, 14, 16)
-        c.drawRoundRect(b, 2.2f * u, 2.2f * u, fill)
-        stroke.shader = null
-        stroke.strokeWidth = 0.32f * u
-        stroke.color = withAlpha(border, 200)
-        c.drawRoundRect(b, 2.2f * u, 2.2f * u, stroke)
-
-        val x = b.left + 4.5f * u
-        val w = b.width() - 9f * u
-        val category: String
-        val headline: String
-        val sub: String
-        if (card != null) {
-            category = card.category
-            headline = card.headline
-            sub = card.sub
-        } else if (CompanionState.lastAtlasLine.isNotBlank()) {
-            category = "ATLAS"
-            headline = CompanionState.lastAtlasLine
-            sub = "Say “Atlas”, or press the knob to talk."
-        } else {
-            category = "ATLAS"
-            headline = "Say “Atlas”, or press the knob to talk."
-            sub = "Tires, engine, the road and home — just ask."
-        }
-        caps(c, category, x, b.top + 5.6f * u, w, border, 2.6f)
-        text.typeface = bold
-        text.textSize = 5.2f * u
-        text.color = Pal.TEXT
-        wrap(c, headline, x, b.top + 13.2f * u, w, 2, 6.0f * u)
-        if (sub.isNotBlank()) {
-            text.typeface = regular
-            text.textSize = 3.4f * u
-            text.color = Pal.TEXT2
-            wrap(c, sub, x, b.top + 26.2f * u, w, 2, 4.6f * u)
         }
     }
 
-    private fun drawConversationCard(c: Canvas, b: RectF) {
-        fill.color = Color.argb(232, 13, 14, 16)
-        c.drawRoundRect(b, 2.2f * u, 2.2f * u, fill)
-        stroke.shader = null
-        stroke.strokeWidth = 0.24f * u
-        stroke.color = Pal.HAIRLINE
-        c.drawRoundRect(b, 2.2f * u, 2.2f * u, stroke)
+    private val SKY = Color.parseColor("#78DCFF")
 
-        val x = b.left + 4.5f * u
-        val w = b.width() - 9f * u
+    /** Small weather glyphs for the stage furniture and the above-eyes render:
+     *  sun, cloud, rain, storm bolt, snow — drawn, never emoji. */
+    private fun drawWeatherGlyph(c: Canvas, cx: Float, cy: Float, r: Float, glyph: String) {
+        fun cloud(top: Float, scale: Float, color: Int) {
+            fill.color = color
+            val rr = r * scale
+            c.drawCircle(cx - rr * 0.42f, top + rr * 0.18f, rr * 0.52f, fill)
+            c.drawCircle(cx + rr * 0.05f, top - rr * 0.16f, rr * 0.66f, fill)
+            c.drawCircle(cx + rr * 0.52f, top + rr * 0.20f, rr * 0.46f, fill)
+            r2.set(cx - rr * 0.94f, top + rr * 0.05f, cx + rr * 0.98f, top + rr * 0.52f)
+            c.drawRoundRect(r2, rr * 0.4f, rr * 0.4f, fill)
+        }
+        when (glyph) {
+            "SUNNY" -> {
+                stroke.shader = null
+                stroke.color = GOLD
+                stroke.strokeWidth = 0.42f * u
+                for (i in 0 until 8) {
+                    val ang = Math.toRadians(i * 45.0)
+                    c.drawLine(
+                        cx + (cos(ang) * r * 0.78f).toFloat(), cy + (sin(ang) * r * 0.78f).toFloat(),
+                        cx + (cos(ang) * r * 1.12f).toFloat(), cy + (sin(ang) * r * 1.12f).toFloat(), stroke,
+                    )
+                }
+                fill.color = GOLD
+                c.drawCircle(cx, cy, r * 0.55f, fill)
+            }
+            "RAIN" -> {
+                cloud(cy - r * 0.35f, 0.9f, SKY)
+                stroke.shader = null
+                stroke.color = SKY
+                stroke.strokeWidth = 0.4f * u
+                for (dx in listOf(-0.55f, 0f, 0.55f)) {
+                    c.drawLine(cx + dx * r, cy + r * 0.45f, cx + dx * r - r * 0.18f, cy + r * 0.95f, stroke)
+                }
+            }
+            "STORM" -> {
+                cloud(cy - r * 0.4f, 0.9f, SKY)
+                fill.color = Pal.AMBER
+                path.reset()
+                path.moveTo(cx + r * 0.12f, cy + r * 0.30f)
+                path.lineTo(cx - r * 0.30f, cy + r * 0.78f)
+                path.lineTo(cx + r * 0.02f, cy + r * 0.78f)
+                path.lineTo(cx - r * 0.12f, cy + r * 1.18f)
+                path.lineTo(cx + r * 0.38f, cy + r * 0.62f)
+                path.lineTo(cx + r * 0.08f, cy + r * 0.62f)
+                path.close()
+                c.drawPath(path, fill)
+            }
+            "SNOW" -> {
+                cloud(cy - r * 0.35f, 0.9f, Pal.TEXT)
+                stroke.shader = null
+                stroke.color = Pal.TEXT
+                stroke.strokeWidth = 0.34f * u
+                for (dx in listOf(-0.55f, 0f, 0.55f)) {
+                    val fx = cx + dx * r
+                    val fy = cy + r * 0.72f
+                    val fr = r * 0.20f
+                    for (a in listOf(0.0, 60.0, 120.0)) {
+                        val ang = Math.toRadians(a)
+                        c.drawLine(
+                            fx - (cos(ang) * fr).toFloat(), fy - (sin(ang) * fr).toFloat(),
+                            fx + (cos(ang) * fr).toFloat(), fy + (sin(ang) * fr).toFloat(), stroke,
+                        )
+                    }
+                }
+            }
+            else -> cloud(cy, 1f, SKY) // CLOUDY and anything unknown
+        }
+    }
+
+    /** A card that aged out in the renderer but still sits in state: never
+     *  re-glance at it, never draw it again (a v3 renderer bug made the face
+     *  glance at an invisible card every cooldown cycle). */
+    private var agedOutCard: CompCard? = null
+
+    /**
+     * The ghost card (v4): ONE card in the side zone, Desk/Bedside grammar —
+     * crown, lead headline, body lines or key–value rows, and the Soul Red
+     * accent line along the bottom whose length is the card's remaining
+     * reading-hold (the mockup's red line, made honest). Timed cards fade
+     * in over 520 ms and out over 320 ms (the ghosts' cross-fade numbers)
+     * and age out at their reading-hold (CarCards), not a fixed timeout.
+     * With no card up, the zone shows the live conversation, or the resting
+     * hint at rest.
+     */
+    private fun drawGhostCard(c: Canvas, b: RectF, now: Long) {
+        var card = CompanionState.currentCard
+        if (card != null && card === agedOutCard) card = null
+        if (card != null && card !== lastSeenCard) {
+            // NAV→NAV swaps are the live guidance surface updating in place
+            // (distance counting down) — not a new card landing, so the face
+            // doesn't re-glance at every update.
+            val navUpdate = card.kind == CardKind.NAV && lastSeenCard?.kind == CardKind.NAV
+            lastSeenCard = card
+            agedOutCard = null
+            if (!navUpdate) FaceEngine.react(FaceEngine.Reaction.CARD_GLANCE)
+        }
+        var alpha = 1f
+        var holdFrac = 1f
+        if (card != null && !card.sticky) {
+            val age = now - card.at
+            if (age > card.holdMs) {
+                if (lastSeenCard === card) {
+                    lastSeenCard = null
+                    FaceEngine.react(FaceEngine.Reaction.SHRUG)
+                }
+                agedOutCard = card
+                card = null
+            } else {
+                alpha = minOf(1f, age / 520f) * minOf(1f, (card.holdMs - age) / 320f)
+                holdFrac = 1f - age.toFloat() / card.holdMs
+            }
+        }
+
+        val listening = CompanionState.orbState == OrbState.LISTENING
         val user = CompanionState.lastUserLine
         val atlas = CompanionState.lastAtlasLine
-        val listening = CompanionState.orbState == OrbState.LISTENING
+        val showConversation = card == null && (user.isNotBlank() || atlas.isNotBlank() || listening)
+
+        val border = when {
+            card?.kind == CardKind.ALERT -> Pal.ALARM
+            card?.kind == CardKind.WEATHER -> SKY
+            card?.kind == CardKind.NAV -> SKY
+            else -> GOLD
+        }
+        val layer = if (alpha < 1f) c.saveLayerAlpha(b, (255 * alpha).toInt().coerceIn(0, 255)) else -1
+        fill.color = Color.argb(235, 10, 10, 12)
+        c.drawRoundRect(b, 2.2f * u, 2.2f * u, fill)
+        stroke.shader = null
+        stroke.strokeWidth = 0.30f * u
+        stroke.color = withAlpha(if (card == null && !showConversation) Pal.HAIRLINE else border, 200)
+        c.drawRoundRect(b, 2.2f * u, 2.2f * u, stroke)
+
+        val x = b.left + 4.5f * u
+        val w = b.width() - 9f * u
         when {
-            user.isBlank() && atlas.isBlank() -> {
-                text.typeface = regular
-                text.textSize = 3.6f * u
-                text.color = Pal.TEXT2
-                wrap(c, if (listening) "Listening…" else "Your conversation with Atlas appears here.", x, b.top + 7.2f * u, w, 2, 5f * u)
+            card != null -> {
+                caps(c, card.category, x, b.top + 5.8f * u, w, border, 2.5f)
+                text.typeface = bold
+                text.textSize = 5.0f * u
+                text.color = Pal.TEXT
+                wrap(c, card.headline, x, b.top + 13.4f * u, w, 2, 6.0f * u)
+                var ty = b.top + 27.5f * u
+                if (card.rows.isNotEmpty()) {
+                    for ((label, value) in card.rows.take(5)) {
+                        text.typeface = medium
+                        text.textSize = 3.3f * u
+                        text.color = Pal.TEXT2
+                        c.drawText(fit(label, w * 0.52f), x, ty, text)
+                        text.typeface = bold
+                        text.textSize = 3.7f * u
+                        text.color = Pal.TEXT
+                        text.textAlign = Paint.Align.RIGHT
+                        c.drawText(fit(value, w * 0.55f), x + w, ty, text)
+                        text.textAlign = Paint.Align.LEFT
+                        ty += 6.4f * u
+                    }
+                }
+                for (line in card.lines.take(3)) {
+                    text.typeface = regular
+                    text.textSize = 3.5f * u
+                    text.color = Pal.TEXT2
+                    c.drawText(fit(line, w), x, ty, text)
+                    ty += 5.4f * u
+                }
+                if (card.sub.isNotBlank()) {
+                    text.typeface = regular
+                    text.textSize = 3.3f * u
+                    text.color = Pal.TEXT2
+                    wrap(c, card.sub, x, ty + 1.2f * u, w, 2, 4.8f * u)
+                }
             }
-            else -> {
-                var top = b.top + 7.0f * u
+            showConversation -> {
+                caps(c, if (listening) "LISTENING" else "ATLAS", x, b.top + 5.8f * u, w, GOLD, 2.5f)
+                var ty = b.top + 13.4f * u
                 if (user.isNotBlank() || listening) {
                     text.typeface = medium
                     text.textSize = 3.8f * u
                     text.color = Pal.TEXT2
-                    wrap(c, "Jon: ${user.ifBlank { "…" }}", x, top, w, 2, 5.2f * u)
-                    top += 12.5f * u
+                    wrap(c, "Jon: ${user.ifBlank { "…" }}", x, ty, w, 2, 5.4f * u)
+                    ty += 13.5f * u
                 }
                 if (atlas.isNotBlank()) {
                     text.typeface = medium
                     text.textSize = 3.8f * u
                     text.color = Pal.TEXT
-                    wrap(c, "Atlas: $atlas", x, top, w, 2, 5.2f * u)
+                    wrap(c, "Atlas: $atlas", x, ty, w, 3, 5.4f * u)
                 }
             }
+            else -> {
+                caps(c, "ATLAS", x, b.top + 5.8f * u, w, GOLD, 2.5f)
+                text.typeface = bold
+                text.textSize = 4.6f * u
+                text.color = Pal.TEXT2
+                wrap(c, "Say “Atlas”, or press the knob to talk.", x, b.top + 13.4f * u, w, 2, 5.8f * u)
+                text.typeface = regular
+                text.textSize = 3.3f * u
+                text.color = Pal.SILVER
+                wrap(c, "Gauges, tires, weather, home — just ask, and it comes up here.", x, b.top + 27.5f * u, w, 2, 4.8f * u)
+            }
         }
-    }
 
-    /** Bottom strip of the Companion view: four chunky mini-gauges + the tires pill. */
-    private fun drawCompanionStrip(c: Canvas, b: RectF, s: VehicleState) {
-        val pillW = measureTiresPill(s)
-        val gaugesW = b.width() - pillW - 3f * u
-        val o = s.obd
-        val live = o.connected
-        val minis = listOf(
-            MiniGauge("RPM", if (live && o.rpm != null) "%,d".format(o.rpm) else "—",
-                (o.rpm ?: 0) / 7000f, if (live && (o.rpm ?: 0) > 6200) Pal.ALARM else null),
-            MiniGauge("COOLANT", if (live && o.coolantF != null) "${o.coolantF.roundToInt()}°" else "—",
-                ((o.coolantF ?: 100f) - 100f) / 160f,
-                if (live && o.coolantF != null && o.coolantF >= 230f) Pal.ALARM else if (live && o.coolantF != null && o.coolantF >= 215f) Pal.AMBER else null),
-            MiniGauge("FUEL", if (live && o.fuelPct != null) "${o.fuelPct}%" else "—",
-                (o.fuelPct ?: 0) / 100f,
-                if (live && o.fuelPct != null && o.fuelPct <= 8) Pal.ALARM else if (live && o.fuelPct != null && o.fuelPct <= 15) Pal.AMBER else null),
-            MiniGauge("BATTERY", if (live && o.voltage != null) "%.1f".format(o.voltage) else "—",
-                ((o.voltage ?: 10f) - 10f) / 6f,
-                if (live && o.voltage != null && (o.rpm ?: 0) > 600 && o.voltage < 13f) Pal.AMBER else null),
-        )
-        val cw = gaugesW / minis.size
-        minis.forEachIndexed { i, g ->
-            drawMiniGauge(c, RectF(b.left + cw * i, b.top, b.left + cw * (i + 1), b.bottom), g)
+        // The Soul Red accent: for a timed card it's the remaining hold,
+        // draining; for anything else it rests at full width, quieter.
+        fill.color = withAlpha(Pal.RED, if (card != null && !card.sticky) 235 else 110)
+        val accentW = w * if (card != null && !card.sticky) holdFrac.coerceIn(0f, 1f) else 1f
+        if (accentW > 0.5f) {
+            r.set(x, b.bottom - 3.4f * u, x + accentW, b.bottom - 2.8f * u)
+            c.drawRoundRect(r, 0.3f * u, 0.3f * u, fill)
         }
-        drawTiresPill(c, b.right, b.centerY(), s)
-    }
-
-    private class MiniGauge(val label: String, val value: String, val frac: Float, val warn: Int?)
-
-    private fun drawMiniGauge(c: Canvas, b: RectF, g: MiniGauge) {
-        text.textAlign = Paint.Align.CENTER
-        caps(c, g.label, b.centerX(), b.top + 3.2f * u, b.width() - 2f * u, Pal.TEXT2, 2.5f)
-        val cx = b.centerX()
-        val cy = b.top + b.height() * 0.68f
-        val rad = min(b.width() * 0.32f, b.height() * 0.44f)
-        r.set(cx - rad, cy - rad, cx + rad, cy + rad)
-        stroke.shader = null
-        stroke.strokeWidth = 2.4f * u
-        stroke.color = Pal.TRACK
-        c.drawArc(r, 135f, 270f, false, stroke)
-        val frac = g.frac.coerceIn(0f, 1f)
-        if (frac > 0.01f) {
-            stroke.color = g.warn ?: arcColor(frac * 0.85f)
-            c.drawArc(r, 135f, 270f * frac, false, stroke)
-        }
-        text.typeface = condensed
-        text.textSize = fitTextSize(g.value, rad * 1.7f, 5.6f * u, 3.4f * u)
-        text.color = g.warn ?: Pal.TEXT
-        c.drawText(g.value, cx, cy + text.textSize * 0.34f, text)
-        text.textAlign = Paint.Align.LEFT
+        if (layer >= 0) c.restoreToCount(layer)
     }
 
     /** (text, color) for the tires pill, shared by the Companion strip and GAUGES. */
@@ -1075,27 +1160,27 @@ class DashRenderer {
      * edge; [baseY] is the baseline of the speed digits it sits beside.
      * Returns the chip's width so callers can advance past it.
      */
-    private fun drawLimitChip(c: Canvas, x: Float, baseY: Float, limit: Int): Float {
-        val w = 8.8f * u
-        val h = 10.6f * u
-        val top = baseY - h + 1.4f * u
+    private fun drawLimitChip(c: Canvas, x: Float, baseY: Float, limit: Int, scale: Float = 1f): Float {
+        val w = 8.8f * u * scale
+        val h = 10.6f * u * scale
+        val top = baseY - h + 1.4f * u * scale
         r.set(x, top, x + w, top + h)
         fill.color = Color.WHITE
-        c.drawRoundRect(r, 1.5f * u, 1.5f * u, fill)
+        c.drawRoundRect(r, 1.5f * u * scale, 1.5f * u * scale, fill)
         stroke.shader = null
-        stroke.strokeWidth = 0.5f * u
+        stroke.strokeWidth = 0.5f * u * scale
         stroke.color = Color.BLACK
-        c.drawRoundRect(r, 1.5f * u, 1.5f * u, stroke)
+        c.drawRoundRect(r, 1.5f * u * scale, 1.5f * u * scale, stroke)
         text.textAlign = Paint.Align.CENTER
         text.color = Color.BLACK
         text.typeface = bold
-        text.textSize = 2.1f * u
+        text.textSize = 2.1f * u * scale
         text.letterSpacing = 0.18f
-        c.drawText("LIMIT", x + w / 2f, top + 3.4f * u, text)
+        c.drawText("LIMIT", x + w / 2f, top + 3.4f * u * scale, text)
         text.letterSpacing = 0f
         text.typeface = condensed
-        text.textSize = 5.8f * u
-        c.drawText(limit.toString(), x + w / 2f, top + h - 1.5f * u, text)
+        text.textSize = 5.8f * u * scale
+        c.drawText(limit.toString(), x + w / 2f, top + h - 1.5f * u * scale, text)
         text.textAlign = Paint.Align.LEFT
         return w
     }

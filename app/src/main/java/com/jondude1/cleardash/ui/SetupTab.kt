@@ -66,6 +66,7 @@ import com.jondude1.cleardash.companion.Captures
 import com.jondude1.cleardash.companion.CodeExplanations
 import com.jondude1.cleardash.companion.Companion
 import com.jondude1.cleardash.companion.CompanionState
+import com.jondude1.cleardash.companion.ConversationSummaries
 import com.jondude1.cleardash.companion.Maintenance
 import com.jondude1.cleardash.companion.WakeSpotter
 import com.jondude1.cleardash.data.DataHub
@@ -242,9 +243,17 @@ private fun CompanionCard() {
             val brain = CompanionState.brainLabel
             val capturesPending = Captures.pending().size
             val capturesDelivered = Prefs.capturesDelivered
+            val summariesPending = ConversationSummaries.pending().size
+            val summariesDelivered = Prefs.summariesDelivered
+            val duck = CompanionState.audioDuck
             val home = CompanionState.homeStatus
             val lastTrip = Prefs.lastTripSummary
             val lastTripAt = Prefs.lastTripAt
+            val snaps = CompanionState.snapsThisDrive
+            val snapCandidates = CompanionState.snapCandidatesThisDrive
+            val lastSnap = CompanionState.lastSnapNote
+            val wxTemp = CompanionState.weatherTempF
+            val wxCond = CompanionState.weatherCondition
         }
     }
 
@@ -302,6 +311,14 @@ private fun CompanionCard() {
             }
             Switch(checked = quiet, onCheckedChange = { CompanionState.setQuiet(it) })
         }
+        var snapsOn by remember { mutableStateOf(Prefs.snapsEnabled) }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Snap controls", color = C.text, fontSize = 15.sp)
+                Hint("One snap shushes Atlas mid-sentence (or dismisses the card). Two snaps are \"hey Atlas\" — he starts listening. Three or more do nothing in the car. The diagnostics below count accepted snaps and rejected look-alikes, so false positives on real drives are visible.")
+            }
+            Switch(checked = snapsOn, onCheckedChange = { snapsOn = it; Companion.setSnapsEnabled(ctx, it) })
+        }
         Text("Diagnostics", color = C.text, fontSize = 15.sp)
         StatusLine(
             "Last wake",
@@ -329,6 +346,12 @@ private fun CompanionCard() {
             "${diag.capturesPending} waiting for Hermes · ${diag.capturesDelivered} delivered",
             diag.capturesPending == 0,
         )
+        StatusLine(
+            "Conversation summaries",
+            "${diag.summariesPending} waiting for Hermes · ${diag.summariesDelivered} delivered",
+            diag.summariesPending == 0,
+        )
+        StatusLine("Media duck", diag.duck, if (diag.duck == "held") true else null)
         StatusLine("Recognizer", diag.recognizer, null)
         StatusLine(
             "Voice engine",
@@ -338,6 +361,17 @@ private fun CompanionCard() {
             null,
         )
         StatusLine("Home status", diag.home, null)
+        StatusLine(
+            "Stage weather",
+            if (diag.wxTemp == null) "No snapshot yet" else "${diag.wxTemp}°F · ${diag.wxCond}",
+            diag.wxTemp != null,
+        )
+        StatusLine(
+            "Snaps this drive",
+            "${diag.snaps} accepted · ${diag.snapCandidates} look-alikes rejected" +
+                if (diag.lastSnap.isNotBlank()) " · last: ${diag.lastSnap}" else "",
+            if (diag.snaps == 0) null else true,
+        )
         StatusLine(
             "Last trip",
             if (diag.lastTrip.isBlank()) "No trip yet" else diag.lastTrip,

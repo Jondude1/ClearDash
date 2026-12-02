@@ -47,23 +47,25 @@ object AlertEngine {
             t.battery?.let { if (it in 1..10) active += CarAlert("tire_batt_$wheel", "Tire sensor battery low", "${wheel.label} sensor at $it%", Severity.INFO) }
         }
 
-        // Engine
+        // Engine — v4 OBD SILENCE (Jon, 2026-12-02): OBD data feeds context,
+        // census, MedChart, digest and Setup, but NOTHING OBD-sourced
+        // initiates an alert, card, notification or spoken line. The old
+        // live-data alerts (coolant temperature, charging voltage, battery
+        // voltage) are GONE — they were OBD notifications.
+        //
+        // The ONE elevator (Jon, 2026-12-02, restoring the F5 exception):
+        // a fault CODE in an urgent family (Dtcs.isUrgent) surfaces. And
+        // KNOWN CODES = BASELINE: a code this car carries persistently
+        // (Prefs.baselineCodes — it joins the baseline after a completed
+        // trip) has zero salience even if its family is urgent: recorded,
+        // never surfaced. New non-urgent codes stay silent too; they're
+        // answered in plain English only when Jon asks.
         val o = s.obd
         if (o.connected) {
-            o.coolantF?.let { if (it >= 230f) active += CarAlert("coolant", "Engine running hot", "Coolant ${it.roundToInt()}°F", Severity.CRITICAL) }
-            val v = o.voltage
-            val rpm = o.rpm ?: 0
-            if (v != null) {
-                if (rpm > 600 && v < 13.0f) active += CarAlert("charging", "Charging voltage low", "%.1f V with the engine running".format(v), Severity.WARN)
-                if (rpm < 100 && v < 11.9f) active += CarAlert("battery", "Battery low", "%.1f V".format(v), Severity.WARN)
-            }
-            // Check-engine fault codes: URGENT codes only (F5 urgency gate —
-            // see Dtcs.isUrgent). Non-urgent codes are silent: no alert, no
-            // card, no phone notification; they're still read, recorded and
-            // listed in Setup. Each urgent code raises once (the repeat/forget
-            // machinery below re-raises it only if it clears and comes back).
+            val baseline = Prefs.baselineCodes
             for (d in o.dtcs) {
                 if (!Dtcs.isUrgent(d.code)) continue
+                if (d.code in baseline) continue
                 active += CarAlert(
                     "dtc_${d.code}", "Check engine: ${d.code}",
                     d.description + if (d.pending) " (pending)" else "",
