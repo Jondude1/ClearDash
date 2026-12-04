@@ -66,6 +66,18 @@ object Companion {
     private var scope: CoroutineScope? = null
     @Volatile private var started = false
 
+    // ── v4.2 AA session binding (Prefs.aaSessionBehavior) ────────────────
+    // [aaSessionLive] is true between DashSession create and destroy.
+    // [aaSilence] latches at session end (toggle ON): no proactive speech
+    // initiates while it stands — the car is empty. It clears at the next
+    // session start, and in startInternal (a fresh companion run is a new
+    // get-in context). Neither is touched by stop(): a trip debrief that
+    // fires after the service tore down must still see the silence.
+    @Volatile private var aaSessionLive = false
+    @Volatile private var aaSilence = false
+    /** Kind of the utterance currently on the speakers, for session-end cancel. */
+    @Volatile private var currentUtteranceKind: SpeechKind? = null
+
     // per-drive state — reset in start()
     private val history = ArrayDeque<HermesClient.Turn>()
     private val seenAlertKeys = HashSet<String>()
@@ -342,6 +354,10 @@ object Companion {
         history.clear()
         seenAlertKeys.clear()
         greetedThisRun = false
+        // v4.2: a fresh companion run is a new get-in context — any latched
+        // session silence from a previous run does not carry into it. (If an
+        // AA session is live, DashSession re-latches state via its hooks.)
+        aaSilence = false
         fuelSpoken = false
         lastChatterAt = 0L
         lastChatterLat = null
@@ -601,6 +617,50 @@ object Companion {
         Voice.destroy()
     }
 
+    /**
+     * v4.2: an Android Auto session started (DashSession lifecycle onCreate,
+     * right after start()). GREET ON GET-IN: with the session behavior ON,
+     * the startup greeting is re-armed for this get-in — if the companion
+     * was already running (phone UI, a previous session), greetedThisRun
+     * may already be spent, and a fresh session is exactly when the
+     * greeting belongs. maybeGreet()'s once-per-60-min cap still applies,
+     * so errand hops don't get a greeting each. Toggle OFF: no-op beyond
+     * the liveness flag (pre-v4.2 behavior).
+     */
+    fun onAaSessionStart() {
+        aaSessionLive = true
+        aaSilence = false
+        if (Prefs.aaSessionBehavior) {
+            greetedThisRun = false
+            Log.i(TAG, "AA session start — greeting re-armed for this get-in (60-min cap still applies)")
+        }
+    }
+
+    /**
+     * v4.2: the Android Auto session ended (DashSession lifecycle
+     * onDestroy, before the service tears down). SILENCE AFTER THE DRIVE
+     * STOPS (toggle ON): latch [aaSilence] — the speak gate then refuses
+     * all new PROACTIVE speech, chatter stands down, and a trip debrief
+     * that fires from here on is card + conversation-summary only. An
+     * in-flight PROACTIVE utterance is stopped (same safe ordering as the
+     * snap shush); an EXCHANGE Jon is mid-way through is left alone.
+     * Toggle OFF: only the liveness flag moves (pre-v4.2 behavior).
+     */
+    fun onAaSessionEnd() {
+        aaSessionLive = false
+        if (!Prefs.aaSessionBehavior) return
+        aaSilence = true
+        if (!conversationActive && currentUtterance != null && currentUtteranceKind == SpeechKind.PROACTIVE) {
+            Log.i(TAG, "AA session end — stopping in-flight proactive speech")
+            currentUtterance = null // before stopSpeaking: its callback must see it retired
+            Voice.stopSpeaking()
+            if (CompanionState.orbState == OrbState.SPEAKING) {
+                CompanionState.setOrb(if (CompanionState.hermesUp) OrbState.IDLE else OrbState.OFFLINE)
+            }
+        }
+        Log.i(TAG, "AA session end — proactive silence latched until the next get-in")
+    }
+
     // ───────────────────────── conversation entry points ─────────────────────────
 
     /** Knob press on the Companion view, the WAKE broadcast, or Setup's test button. */
@@ -831,6 +891,7 @@ object Companion {
             return
         }
         val talk = fresh.joinToString("\n")
+        val driveLabel = currentDriveLabel()
         sc.launch(Dispatchers.IO) {
             try {
                 val summary = HermesClient.chat(
@@ -838,7 +899,15 @@ object Companion {
                         "Write 2–4 plain sentences covering the topics discussed and any " +
                         "decisions, plans or requests Jon made. Plain text, no preamble, " +
                         "no markdown. If the exchange was trivial (one quick question), " +
-                        "one sentence is fine.",
+                        "one sentence is fine. " +
+                        // v4.2 (temporal grounding): this summary is read back
+                        // days later, so relative time words must be resolved
+                        // NOW, while the date is known.
+                        "Today is ${SimpleDateFormat("EEEE, MMMM d", Locale.US).format(Date())}. " +
+                        "If Jon mentions a relative time — 'tomorrow', 'tonight', 'next week', " +
+                        "'on Friday' — resolve it to the actual calendar day or date in the " +
+                        "summary (write 'tomorrow (Saturday)' or the date itself). Never leave " +
+                        "a bare relative time word in the summary.",
                     emptyList(),
                     "Summarize this conversation:\n$talk",
                     recordDiagnostics = false,
@@ -857,7 +926,10 @@ object Companion {
                     // memory (last 3) that systemPrompt() reads back — v4.0 sent
                     // summaries to Hermes but never read them again, so every
                     // drive started amnesiac.
-                    Prefs.pushRecentSummary(summary)
+                    // v4.2: stamped with the time and this drive's label, so
+                    // the read-back can say WHEN it happened (temporal
+                    // grounding — see summaryWhen).
+                    Prefs.pushRecentSummary(summary, driveLabel)
                     Log.i(TAG, "Conversation summary queued for Hermes (${summary.length} chars)")
                 }
             } finally {
@@ -1578,6 +1650,7 @@ object Companion {
         val deferred = CompletableDeferred<Unit>()
         utteranceWaiters[id] = deferred
         currentUtterance = id
+        currentUtteranceKind = SpeechKind.EXCHANGE // streamed chunks are always Jon's exchange
         CompanionState.setOrb(OrbState.SPEAKING)
         FaceEngine.onSentenceBoundary() // chunks ARE sentences: blink with the speech
         Voice.speak(chunk, id)
@@ -1609,6 +1682,9 @@ object Companion {
             // cards-only between 22:00 and 05:00.
             if (lateNight()) return
             if (CompanionState.quietDrive) return
+            // v4.2 session silence: the AA session has ended and the car is
+            // empty — no proactive speech initiates until the next get-in.
+            if (Prefs.aaSessionBehavior && aaSilence) return
         }
         speakNow(kind, text, followUp)
     }
@@ -1616,6 +1692,7 @@ object Companion {
     private fun speakNow(kind: SpeechKind, text: String, followUp: Boolean = false) {
         val id = "utt-${utteranceSeq.incrementAndGet()}"
         currentUtterance = id
+        currentUtteranceKind = kind
         currentUtteranceFollowUp = followUp
         // Standalone utterance (no conversation session holding the duck):
         // take the MAY_DUCK focus for this utterance; onSpoken schedules
@@ -1637,12 +1714,16 @@ object Companion {
         // Streaming chunks complete their waiter and nothing else — the stream
         // consumer owns orb state and the follow-up window while a reply streams.
         utteranceWaiters.remove(id)?.let { waiter ->
-            if (currentUtterance == id) currentUtterance = null
+            if (currentUtterance == id) {
+                currentUtterance = null
+                currentUtteranceKind = null
+            }
             waiter.complete(Unit)
             return
         }
         if (currentUtterance != id) return
         currentUtterance = null
+        currentUtteranceKind = null
         val followUp = currentUtteranceFollowUp
         currentUtteranceFollowUp = false
         if (CompanionState.orbState == OrbState.SPEAKING) {
@@ -1762,6 +1843,8 @@ object Companion {
      */
     private fun maybeChatter() {
         if (chatterInFlight || conversationActive) return
+        // v4.2 session silence: don't even generate chatter for an empty car.
+        if (Prefs.aaSessionBehavior && aaSilence) return
         if (CompanionState.quietDrive || !CompanionState.hermesUp) return
         if (CompanionState.orbState != OrbState.IDLE) return
         val s = DataHub.state.value
@@ -1863,9 +1946,16 @@ object Companion {
                 val material = buildString {
                     // v4.1 (Fix 3): callback material is the rolling memory —
                     // the last few drives' summaries, not just the newest one.
+                    // v4.2: rendered with their ages (summaryWhen), so a
+                    // callback opens with the gap in it — "yesterday you
+                    // were saying…" — not as if it were minutes ago.
                     val summaries = Prefs.recentSummaries()
                     if (summaries.isNotEmpty()) {
-                        append("Summaries of recent drives: ${summaries.joinToString(" | ")} ")
+                        val nowMs = System.currentTimeMillis()
+                        append(
+                            "Summaries of recent drives: " +
+                                summaries.joinToString(" | ") { e -> "${summaryWhen(e, nowMs)}: ${e.text}" } + " "
+                        )
                     }
                     val tail = unflushedTalk.takeLast(6)
                     if (tail.isNotEmpty()) append("Recent talk this drive: ${tail.joinToString(" ")}")
@@ -2034,6 +2124,15 @@ object Companion {
         CompanionState.setCard(CompCard("TRIP", headline, cardSub, CardKind.INFO))
         // PROACTIVE: Quiet reduces this to the card alone; over media it
         // simply ducks (DUCK, DON'T PAUSE) like all speech now.
+        // v4.2 session silence: if the AA session already ended, this
+        // debrief is card + conversation summary only (the summary was
+        // flushed at the top of this function) — never spoken into an
+        // empty car. Still connected and parked → the session is live and
+        // the spoken debrief stands. The speak() gate enforces it; this
+        // log line makes the choice visible.
+        if (Prefs.aaSessionBehavior && aaSilence) {
+            Log.i(TAG, "Trip debrief after AA session end — card + summary only, not spoken")
+        }
         speak(SpeechKind.PROACTIVE, spoken)
         // Quirks: a smooth drive (real length, no alerts raised) earns the
         // pride settle; anything else gets the plain content settle.
@@ -2930,6 +3029,61 @@ object Companion {
 
     // ───────────────────────── Hermes prompt ─────────────────────────
 
+    /** v4.2: the label stamped onto a summary when it's queued — the
+     *  classified commute when there is one, else the time of day. */
+    private fun currentDriveLabel(): String = when (commute?.kind) {
+        CommuteModel.Kind.MORNING_COMMUTE, CommuteModel.Kind.TO_WORK -> "morning commute to work"
+        CommuteModel.Kind.EVENING_COMMUTE, CommuteModel.Kind.TO_HOME -> "evening commute home"
+        null -> when (Calendar.getInstance().get(Calendar.HOUR_OF_DAY)) {
+            in 5..11 -> "morning drive"
+            in 12..16 -> "afternoon drive"
+            in 17..21 -> "evening drive"
+            else -> "late-night drive"
+        }
+    }
+
+    /** "~9 hours" / "~26 hours" / "~3 days" / "~40 minutes" for an age in ms. */
+    private fun ageText(ageMs: Long): String = when {
+        ageMs < 90 * 60_000L -> "~${maxOf(1L, ageMs / 60_000L)} minutes"
+        ageMs < 48 * 3_600_000L -> "~${ageMs / 3_600_000L} hours"
+        else -> "~${ageMs / 86_400_000L} days"
+    }
+
+    /**
+     * v4.2 TEMPORAL GROUNDING: renders WHEN a remembered conversation
+     * happened, in human terms computed at prompt time — "This morning
+     * (~9 hours ago)", "Yesterday evening (Thu, ~26 hours ago)", "3 days
+     * ago (Mon)". v4.1 fed the summaries in bare, and Atlas cheerfully
+     * resumed yesterday's talk as if seconds had passed. Entries migrated
+     * from v4.1 (atMs = 0, age unknown) render by label only — no date is
+     * ever invented for them.
+     */
+    private fun summaryWhen(e: Prefs.SummaryEntry, now: Long): String {
+        if (e.atMs <= 0L) return e.label.ifBlank { "An earlier drive" }
+        val cal = Calendar.getInstance().apply { timeInMillis = e.atMs }
+        val dayPart = when (cal.get(Calendar.HOUR_OF_DAY)) {
+            in 5..11 -> "morning"
+            in 12..16 -> "afternoon"
+            in 17..21 -> "evening"
+            else -> "late night"
+        }
+        val startOfDay = { ms: Long ->
+            Calendar.getInstance().apply {
+                timeInMillis = ms
+                set(Calendar.HOUR_OF_DAY, 0); set(Calendar.MINUTE, 0)
+                set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+            }.timeInMillis
+        }
+        val dayDiff = ((startOfDay(now) - startOfDay(e.atMs)) / 86_400_000L).toInt().coerceAtLeast(0)
+        val age = ageText((now - e.atMs).coerceAtLeast(0L))
+        val base = when (dayDiff) {
+            0 -> "This $dayPart ($age ago)"
+            1 -> "Yesterday $dayPart (${SimpleDateFormat("EEE", Locale.US).format(Date(e.atMs))}, $age ago)"
+            else -> "$dayDiff days ago (${SimpleDateFormat("EEE", Locale.US).format(Date(e.atMs))})"
+        }
+        return if (e.label.isNotBlank()) "$base · ${e.label}" else base
+    }
+
     private fun systemPrompt(): String {
         val s = DataHub.state.value
         val speed = s.bestSpeed ?: 0f
@@ -2957,12 +3111,25 @@ object Companion {
         // of earlier drives, so Atlas re-asked settled questions daily.
         // Plus the standing geography and, when classified, this drive's
         // commute stated AS FACT with the never-ask rule.
+        // v4.2 TEMPORAL GROUNDING: each summary is rendered WITH its age
+        // (summaryWhen) — bare summaries made Atlas resume yesterday's
+        // conversation as if it had happened seconds ago — and when the
+        // newest memory is hours old, the prompt says so outright.
         val memory = StringBuilder()
         val recent = Prefs.recentSummaries()
         if (recent.isNotEmpty()) {
-            memory.append(" Memory — recent drives: ")
-            memory.append(recent.joinToString(" | "))
+            val nowMs = System.currentTimeMillis()
+            memory.append(" Memory — your earlier conversations with Jon in the car: ")
+            memory.append(recent.joinToString(" | ") { e -> "${summaryWhen(e, nowMs)}: ${e.text}" })
             memory.append(".")
+            val newest = recent.last()
+            if (newest.atMs > 0L && nowMs - newest.atMs > 3 * 3_600_000L) {
+                memory.append(
+                    " Your last conversation with Jon was ${ageText(nowMs - newest.atMs)} ago" +
+                        " — do not speak as if it just happened; if you pick a thread back up," +
+                        " acknowledge the gap naturally."
+                )
+            }
         }
         memory.append(
             " Standing facts: the car is a 2018 Mazda CX-5 named Stitch — Jon named it" +

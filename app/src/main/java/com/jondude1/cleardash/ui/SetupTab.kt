@@ -68,6 +68,7 @@ import com.jondude1.cleardash.companion.Companion
 import com.jondude1.cleardash.companion.CompanionState
 import com.jondude1.cleardash.companion.ConversationSummaries
 import com.jondude1.cleardash.companion.Maintenance
+import com.jondude1.cleardash.companion.SnapDetector
 import com.jondude1.cleardash.companion.WakeSpotter
 import com.jondude1.cleardash.data.DataHub
 import com.jondude1.cleardash.data.AutoSelector
@@ -328,6 +329,43 @@ private fun CompanionCard() {
             }
             Switch(checked = snapsOn, onCheckedChange = { snapsOn = it; Companion.setSnapsEnabled(ctx, it) })
         }
+        // v4.2: snap sensitivity is Jon's to tune right here — no app update
+        // needed. SnapDetector reads the pref live, frame by frame.
+        var snapSens by remember { mutableStateOf(Prefs.snapSensitivity) }
+        Text("Snap sensitivity", color = C.text, fontSize = 15.sp)
+        Segmented(listOf("Gentle", "Standard", "Eager"), listOf("Gentle", "Standard", "Eager").indexOf(snapSens).coerceAtLeast(0)) { i ->
+            snapSens = listOf("Gentle", "Standard", "Eager")[i]
+            Prefs.snapSensitivity = snapSens
+        }
+        Hint("How loud a snap must be to count. Eager (default) hears softer snaps — and more car noises that merely look like one. If Atlas never hears your snaps, go Eager; if the car keeps shushing itself, step down. Takes effect immediately.")
+        // v4.2 snap test readout: the detector's live peak vs its bar,
+        // polled while this screen is open — snap and watch the number.
+        var testPeak by remember { mutableFloatStateOf(0f) }
+        var testBar by remember { mutableFloatStateOf(0f) }
+        var testMax by remember { mutableFloatStateOf(0f) }
+        LaunchedEffect(snapsOn) {
+            while (true) {
+                testPeak = SnapDetector.livePeak
+                testBar = SnapDetector.liveBar
+                testMax = SnapDetector.livePeakMax
+                delay(200)
+            }
+        }
+        StatusLine(
+            "Snap test (live)",
+            if (!snapsOn) "Snap controls are off"
+            else "peak ${"%.2f".format(testPeak)} · loudest 2 s ${"%.2f".format(testMax)} · bar ${"%.2f".format(testBar)}" +
+                if (testBar > 0f && testMax >= testBar) " — that would count" else " — snap and watch it jump",
+            if (testBar > 0f && testMax >= testBar) true else null,
+        )
+        var aaSessionOn by remember { mutableStateOf(Prefs.aaSessionBehavior) }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("Greet on start, quiet when the drive ends", color = C.text, fontSize = 15.sp)
+                Hint("When Android Auto connects, Atlas's greeting is ready (still at most once an hour, so errand hops don't repeat it). When the session ends, he goes quiet — no more chatter, and the trip debrief is a card, never speech into an empty car. Turn it off for the old behavior.")
+            }
+            Switch(checked = aaSessionOn, onCheckedChange = { aaSessionOn = it; Prefs.aaSessionBehavior = it })
+        }
         var gpsOn by remember { mutableStateOf(Prefs.gpsEnabled) }
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -350,6 +388,21 @@ private fun CompanionCard() {
             "${diag.emptyWakes} (${diag.emptyWakeNote.ifBlank { "woke, heard nothing" }})" +
                 if (diag.emptyWakeRetries > 0) " · ${diag.emptyWakeRetries} retries" else "",
             if (diag.emptyWakes == 0) true else null,
+        )
+        // v4.2: the snap counters live up here with the other mic evidence —
+        // in v4.1 they sat at the bottom of this long list, below the fold
+        // of Jon's diagnostics screenshot, effectively invisible.
+        StatusLine(
+            "Snaps this drive",
+            "${diag.snaps} accepted · ${diag.snapCandidates} look-alikes rejected" +
+                if (diag.lastSnap.isNotBlank()) " · last: ${diag.lastSnap}" else "",
+            if (diag.snaps == 0) null else true,
+        )
+        StatusLine(
+            "Snap near-misses",
+            if (diag.snapNearMisses == 0) "None — no transient reached half the level bar"
+            else "${diag.snapNearMisses} reached 50–100% of the bar · last: ${diag.lastNearMiss}",
+            if (diag.snapNearMisses == 0) null else true,
         )
         StatusLine("Brain", diag.brain, null)
         StatusLine(
@@ -405,18 +458,6 @@ private fun CompanionCard() {
             "Stage weather",
             if (diag.wxTemp == null) "No snapshot yet" else "${diag.wxTemp}°F · ${diag.wxCond}",
             diag.wxTemp != null,
-        )
-        StatusLine(
-            "Snaps this drive",
-            "${diag.snaps} accepted · ${diag.snapCandidates} look-alikes rejected" +
-                if (diag.lastSnap.isNotBlank()) " · last: ${diag.lastSnap}" else "",
-            if (diag.snaps == 0) null else true,
-        )
-        StatusLine(
-            "Snap near-misses",
-            if (diag.snapNearMisses == 0) "None — no transient reached half the level bar"
-            else "${diag.snapNearMisses} reached 50–100% of the bar · last: ${diag.lastNearMiss}",
-            if (diag.snapNearMisses == 0) null else true,
         )
         StatusLine(
             "Last trip",

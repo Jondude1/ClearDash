@@ -40,9 +40,16 @@ class DashSession : Session() {
                 // it is idempotent, so this is a no-op when the service
                 // already started it.
                 com.jondude1.cleardash.companion.Companion.start(carContext)
+                // v4.2: the AA session boundary drives the greet/silence
+                // behavior (Prefs.aaSessionBehavior) — start re-arms the
+                // get-in greeting, end latches proactive silence.
+                com.jondude1.cleardash.companion.Companion.onAaSessionStart()
             }
 
             override fun onDestroy(owner: LifecycleOwner) {
+                // v4.2: latch the session-end silence BEFORE the service
+                // tears down, so a late trip debrief still sees it.
+                com.jondude1.cleardash.companion.Companion.onAaSessionEnd()
                 DataHub.release()
                 DataHub.stopService(carContext) // car disconnected: stop draining the battery
             }

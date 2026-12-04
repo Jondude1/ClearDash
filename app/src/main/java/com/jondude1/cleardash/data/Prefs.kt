@@ -283,6 +283,18 @@ object Prefs {
         get() = sp.getBoolean("snaps_enabled", true)
         set(v) = edit { putBoolean("snaps_enabled", v) }
 
+    /**
+     * Android Auto session behavior (v4.2, Jon): "Greet on start, quiet when
+     * the drive ends." Default ON. ON: an AA session start re-arms the
+     * startup greeting (still under the once-per-60-min cap), and at AA
+     * session end all proactive speech stops — pending chatter/greeting is
+     * cancelled and a late trip debrief is card + summary only, never
+     * spoken into an empty car. OFF: pre-v4.2 behavior (no session binding).
+     */
+    var aaSessionBehavior: Boolean
+        get() = sp.getBoolean("aa_session_behavior", true)
+        set(v) = edit { putBoolean("aa_session_behavior", v) }
+
     /** Post-conversation summaries waiting for Hermes delivery (JSON array —
      *  see companion/ConversationSummaries). Same offline-queue discipline
      *  as pendingCaptures: they wait, they retry, they are never lost. */
@@ -301,35 +313,73 @@ object Prefs {
         set(v) = edit { putString("last_summary_text", v) }
 
     /**
-     * v4.1 (Fix 3): the rolling memory — the last few conversation summaries,
-     * oldest first, as a JSON array of strings. Summaries were previously
-     * write-only (they reached Hermes but were never read back, so Atlas
-     * re-asked the same questions every drive). systemPrompt() now carries
-     * these in a MEMORY section. [lastSummaryText] stays as the newest entry
-     * for the existing callback-chatter path.
+     * One remembered drive conversation (v4.2): the summary text, WHEN it
+     * happened (epoch ms — 0 = unknown, for entries migrated from the
+     * v4.1 plain-string format), and a short drive label ("evening commute
+     * home", "morning drive", …). The timestamp is the point of v4.2's
+     * temporal grounding: v4.1 fed summaries into the prompt with no dates,
+     * so Atlas spoke as if yesterday's talk had happened seconds ago.
+     */
+    data class SummaryEntry(val atMs: Long, val label: String, val text: String)
+
+    /**
+     * The rolling memory — the last few conversation summaries, oldest
+     * first, as a JSON array. v4.1 stored plain strings; v4.2 stores
+     * objects {at, label, text}. Parsing accepts BOTH: a bare string
+     * element migrates to an entry with atMs = 0 / label = "" (age
+     * unknown, rendered without a date rather than with a wrong one).
+     * [lastSummaryText] stays as the newest entry's text for the existing
+     * callback-chatter path.
      */
     var recentSummariesJson: String
         get() = sp.getString("recent_summaries", "[]") ?: "[]"
         set(v) = edit { putString("recent_summaries", v) }
 
     /** Parsed [recentSummariesJson], oldest first; empty on any corruption. */
-    fun recentSummaries(): List<String> = try {
+    fun recentSummaries(): List<SummaryEntry> = try {
         val arr = org.json.JSONArray(recentSummariesJson)
-        (0 until arr.length()).map { arr.getString(it) }.filter { it.isNotBlank() }
+        (0 until arr.length()).mapNotNull { i ->
+            when (val el = arr.opt(i)) {
+                is String -> el.trim().takeIf { it.isNotBlank() }?.let { SummaryEntry(0L, "", it) }
+                is org.json.JSONObject -> {
+                    val text = el.optString("text", "").trim()
+                    if (text.isBlank()) null
+                    else SummaryEntry(el.optLong("at", 0L), el.optString("label", "").trim(), text)
+                }
+                else -> null
+            }
+        }
     } catch (_: Exception) {
         emptyList()
     }
 
-    /** Appends a fresh summary, keeping only the newest [MAX_RECENT_SUMMARIES]. */
-    fun pushRecentSummary(text: String) {
+    /**
+     * Appends a fresh summary, stamped NOW (or [atMs] when given) with a
+     * drive [label], keeping only the newest [MAX_RECENT_SUMMARIES].
+     */
+    fun pushRecentSummary(text: String, label: String = "", atMs: Long = System.currentTimeMillis()) {
         val clean = text.trim()
         if (clean.isBlank()) return
-        val list = (recentSummaries() + clean).takeLast(MAX_RECENT_SUMMARIES)
+        val list = (recentSummaries() + SummaryEntry(atMs, label.trim(), clean)).takeLast(MAX_RECENT_SUMMARIES)
         val arr = org.json.JSONArray()
-        list.forEach { arr.put(it) }
+        list.forEach { e ->
+            arr.put(org.json.JSONObject().put("at", e.atMs).put("label", e.label).put("text", e.text))
+        }
         recentSummariesJson = arr.toString()
         lastSummaryText = clean
     }
+
+    /**
+     * Snap sensitivity (v4.2) — Jon tunes this in Setup instead of waiting
+     * for an app update: "Gentle" / "Standard" / "Eager". SnapDetector maps
+     * the one value onto its level bars (absolute floor + floor multiplier,
+     * idle and speaking variants together). Default "Eager" — one notch
+     * MORE sensitive than v4.1's shipped bars (which are "Standard" here),
+     * because Jon's snaps never registered at all on v4.1.
+     */
+    var snapSensitivity: String
+        get() = sp.getString("snap_sensitivity", null) ?: "Eager"
+        set(v) = edit { putString("snap_sensitivity", v) }
 
     /**
      * v4.1 (Fix 4): the in-app GPS switch. Default ON. When OFF, DataHub

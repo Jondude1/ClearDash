@@ -38,10 +38,16 @@ import kotlin.math.sqrt
  *  • DECAY — the PEAK of the frames 2–4 after the candidate must fall
  *    below 70% of the candidate's peak. A snap is ~30–60 ms of energy and
  *    gone; anything sustained is not one.
- *  • LEVEL — peak above an adaptive floor (6× the slow noise RMS idling,
- *    8× while TTS plays, with absolute minimums 0.10 / 0.16), stricter
- *    while speaking, because the speaker output raises the floor and only
- *    a real snap near the phone should clear it.
+ *  • LEVEL — peak above an adaptive floor (a multiplier × the slow noise
+ *    RMS, with an absolute minimum), stricter while speaking, because the
+ *    speaker output raises the floor and only a real snap near the phone
+ *    should clear it. The exact numbers come from ONE sensitivity
+ *    parameter — Jon's Setup choice (Prefs.snapSensitivity), read live
+ *    every frame, so tuning never needs an app update:
+ *
+ *      Gentle    idle max(0.14, floor×8)   speaking max(0.22, floor×10)
+ *      Standard  idle max(0.10, floor×6)   speaking max(0.16, floor×8)   ← v4.1's shipped bars
+ *      Eager     idle max(0.07, floor×4.5) speaking max(0.11, floor×6)   ← default (one notch past v4.1)
  *
  * v4.1 (Fix 2) — why v4.0's snaps never fired: the decay test compared the
  * following frames' whole-frame RMS against the candidate's RMS, but a
@@ -73,6 +79,30 @@ object SnapDetector {
     /** Set by [stopNow]: the loop must be off the mic and stay off until [resume]. */
     @Volatile private var yieldRequested = false
     @Volatile private var yieldRequestedAt = 0L
+
+    // ── v4.2 test readout ────────────────────────────────────────────────
+    // Written every analysed frame (plain volatile writes, no state bump —
+    // Setup polls them on its own timer while it's open). [livePeak] is the
+    // current frame's peak, [liveBar] the bar it must cross, and
+    // [livePeakMax] the loudest peak inside a rolling ~2 s window, so Jon
+    // can snap at the Setup screen and watch his snap's number against the
+    // bar without driving.
+    @Volatile var livePeak: Float = 0f
+        private set
+    @Volatile var liveBar: Float = 0f
+        private set
+    @Volatile var livePeakMax: Float = 0f
+        private set
+    private var livePeakMaxAt = 0L
+
+    /** The level bars for one sensitivity setting (see the class doc table). */
+    private data class Bars(val idleAbs: Float, val idleMult: Float, val speakAbs: Float, val speakMult: Float)
+
+    private fun barsFor(sensitivity: String): Bars = when (sensitivity) {
+        "Gentle" -> Bars(0.14f, 8f, 0.22f, 10f)
+        "Standard" -> Bars(0.10f, 6f, 0.16f, 8f)
+        else -> Bars(0.07f, 4.5f, 0.11f, 6f) // "Eager" (default) + any unknown value
+    }
 
     fun start(context: Context) {
         if (running) return
@@ -276,7 +306,21 @@ object SnapDetector {
             }
 
             val speaking = state == OrbState.SPEAKING
-            val levelBar = maxOf(if (speaking) 0.16f else 0.10f, floorRms * if (speaking) 8f else 6f)
+            // v4.2: bars come from Jon's one sensitivity setting, read live
+            // (a Setup change lands on the very next frame — no restart).
+            val bars = barsFor(Prefs.snapSensitivity)
+            val levelBar = maxOf(
+                if (speaking) bars.speakAbs else bars.idleAbs,
+                floorRms * if (speaking) bars.speakMult else bars.idleMult,
+            )
+            // v4.2 test readout for Setup: current peak, the bar, and the
+            // loudest peak in a rolling ~2 s window.
+            livePeak = peak
+            liveBar = levelBar
+            if (peak >= livePeakMax || now - livePeakMaxAt > 2_000) {
+                livePeakMax = peak
+                livePeakMaxAt = now
+            }
 
             // Sub-window signature around the peak sample (Fix 2): crest,
             // attack and broadband-ness are judged on ±1.5 ms around the
