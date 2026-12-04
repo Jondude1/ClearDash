@@ -7,6 +7,9 @@ import kotlinx.coroutines.flow.StateFlow
 
 /** All user settings. Changes bump [version] so running sources can react. */
 object Prefs {
+    /** How many past-drive conversation summaries the rolling memory keeps. */
+    private const val MAX_RECENT_SUMMARIES = 3
+
     private lateinit var sp: SharedPreferences
     private val _version = MutableStateFlow(0)
     val version: StateFlow<Int> = _version
@@ -296,6 +299,49 @@ object Prefs {
     var lastSummaryText: String
         get() = sp.getString("last_summary_text", "") ?: ""
         set(v) = edit { putString("last_summary_text", v) }
+
+    /**
+     * v4.1 (Fix 3): the rolling memory — the last few conversation summaries,
+     * oldest first, as a JSON array of strings. Summaries were previously
+     * write-only (they reached Hermes but were never read back, so Atlas
+     * re-asked the same questions every drive). systemPrompt() now carries
+     * these in a MEMORY section. [lastSummaryText] stays as the newest entry
+     * for the existing callback-chatter path.
+     */
+    var recentSummariesJson: String
+        get() = sp.getString("recent_summaries", "[]") ?: "[]"
+        set(v) = edit { putString("recent_summaries", v) }
+
+    /** Parsed [recentSummariesJson], oldest first; empty on any corruption. */
+    fun recentSummaries(): List<String> = try {
+        val arr = org.json.JSONArray(recentSummariesJson)
+        (0 until arr.length()).map { arr.getString(it) }.filter { it.isNotBlank() }
+    } catch (_: Exception) {
+        emptyList()
+    }
+
+    /** Appends a fresh summary, keeping only the newest [MAX_RECENT_SUMMARIES]. */
+    fun pushRecentSummary(text: String) {
+        val clean = text.trim()
+        if (clean.isBlank()) return
+        val list = (recentSummaries() + clean).takeLast(MAX_RECENT_SUMMARIES)
+        val arr = org.json.JSONArray()
+        list.forEach { arr.put(it) }
+        recentSummariesJson = arr.toString()
+        lastSummaryText = clean
+    }
+
+    /**
+     * v4.1 (Fix 4): the in-app GPS switch. Default ON. When OFF, DataHub
+     * stops LocationSource updates entirely and the companion's context
+     * says location is unavailable instead of coasting on a stale fix —
+     * Jon's position comes from the car's own phone GPS, quickly, or not
+     * at all. (Home Assistant was never a location source; this toggle is
+     * purely about the app's own GPS.)
+     */
+    var gpsEnabled: Boolean
+        get() = sp.getBoolean("gps_enabled", true)
+        set(v) = edit { putBoolean("gps_enabled", v) }
 
     /**
      * KNOWN CODES = BASELINE (Jon, 2026-12-02): codes this car carries

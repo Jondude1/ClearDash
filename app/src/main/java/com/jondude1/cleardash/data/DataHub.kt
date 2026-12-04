@@ -94,7 +94,10 @@ object DataHub {
         scope = s
         update { it.copy(running = true) }
 
-        location = LocationSource(app).also { it.start() }
+        // v4.1 (Fix 4): the in-app GPS toggle. OFF means no location updates
+        // at all and no stale fix in state — the companion's context then
+        // says "location unavailable" honestly.
+        location = LocationSource(app).also { if (Prefs.gpsEnabled) it.start() }
         accel = AccelSource(app).also { it.start() }
         tpms = TpmsSource(app).also { it.startBackground() }
         MediaSource.start(app)
@@ -115,6 +118,7 @@ object DataHub {
         s.launch {
             // Re-arm the tire scan filters when sensors are assigned or changed.
             var lastIds = Wheel.entries.map { Prefs.tireId(it) }
+            var lastGpsEnabled = Prefs.gpsEnabled
             Prefs.version.collect {
                 val ids = Wheel.entries.map { w -> Prefs.tireId(w) }
                 if (ids != lastIds) {
@@ -122,6 +126,30 @@ object DataHub {
                     tpms?.stopBackground()
                     tpms?.startBackground()
                     update { st -> st.copy(tires = st.tires.filterKeys { w -> Prefs.tireId(w) != null }) }
+                }
+                // v4.1 (Fix 4): GPS toggle flips live, mid-drive.
+                val gpsOn = Prefs.gpsEnabled
+                if (gpsOn != lastGpsEnabled) {
+                    lastGpsEnabled = gpsOn
+                    if (gpsOn) {
+                        if (location == null) location = LocationSource(app)
+                        location?.start()
+                    } else {
+                        location?.stop()
+                        update { st ->
+                            st.copy(
+                                gpsOk = false,
+                                gpsFixAt = 0L,
+                                lat = null,
+                                lon = null,
+                                headingDeg = null,
+                                speedMph = null,
+                                speedLimitMph = null,
+                                speedLimitWayId = null,
+                                roadName = null,
+                            )
+                        }
+                    }
                 }
             }
         }

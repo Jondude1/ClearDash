@@ -26,10 +26,17 @@ import java.util.concurrent.Executors
  * EARS — two recognizers behind one contract (partials stream into
  * CompanionState.lastUserLine; a final delivers the utterance; any error ends the
  * pass quietly):
- *  • the platform SpeechRecognizer (Google's, usually online) — preferred while healthy;
- *  • LocalAsr, the on-device sherpa recognizer (v3.1) — used automatically when the
- *    platform recognizer is unavailable, has errored twice, or Hermes is unreachable
- *    (offline conversation shouldn't depend on Google's ears either).
+ *  • LocalAsr, the on-device sherpa recognizer (v3.1) — the DEFAULT ear since
+ *    v4.1 (Fix 1). It's the path with full MicArbiter discipline and it works
+ *    offline. (v4.0 preferred the platform recognizer whenever Hermes was up,
+ *    with NO settle wait — while the snap detector still held its AudioRecord
+ *    open, so the platform recognizer initialized against a busy mic and
+ *    captured silence at every wake for days. Its empty results also bypassed
+ *    the error counter, so the broken path never flipped.)
+ *  • the platform SpeechRecognizer (Google's, usually online) — fallback only,
+ *    after 2 consecutive local failures, and it now goes through the same
+ *    settle discipline (snap release awaited + spotter settle) before opening.
+ * Empty results count as failures on WHICHEVER path produced them.
  *
  * MOUTH — two engines:
  *  • Kokoro via Atlas Desk (Prefs.ttsUrl): POST {"input"} → MP3, played with a
@@ -82,6 +89,13 @@ object Voice {
     private var recognizer: SpeechRecognizer? = null
     @Volatile private var listening = false
     @Volatile private var platformErrors = 0
+    /** v4.1 (Fix 1): consecutive failures on the LOCAL path — 2 in a row is
+     *  what earns the platform recognizer a turn. Reset by any local success. */
+    @Volatile private var localErrors = 0
+    /** Mic-settle prep for the platform path (blocking waits stay off main). */
+    private val listenExec = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "cleardash-listen-prep").apply { isDaemon = true }
+    }
 
     /** Fired on the main thread when an utterance finishes (or errors). */
     var onUtteranceDone: ((String) -> Unit)? = null
@@ -369,26 +383,54 @@ object Voice {
      */
     fun startListening(onPartial: (String) -> Unit, onFinal: (String) -> Unit, onError: (Int) -> Unit) {
         val ctx = appCtx ?: run { onError(SpeechRecognizer.ERROR_CLIENT); return }
+        // Fix 1 (arbiter completeness): before ANY listen starts, the snap
+        // detector is COMMANDED off the mic and its release awaited (bounded
+        // ~300 ms inside stopNow) — the same discipline the spotter gets.
+        // Whichever recognizer opens next does so against a free mic.
+        SnapDetector.stopNow()
+        // Every exit from this listen hands the mic back to snap detection.
+        val doneFinal: (String) -> Unit = { t -> SnapDetector.resume(); onFinal(t) }
+        val doneError: (Int) -> Unit = { e -> SnapDetector.resume(); onError(e) }
+
         val platformOk = SpeechRecognizer.isRecognitionAvailable(ctx)
-        val preferLocal = !platformOk || platformErrors >= 2 || !CompanionState.hermesUp
-        if (preferLocal && LocalAsr.modelUsable()) {
+        // Local ASR is the default ear. The platform recognizer earns a turn
+        // only after 2 consecutive local failures (or when no local model
+        // can run at all); if the platform is unavailable, local is used
+        // regardless of its counter — a degraded ear beats none.
+        val useLocal = LocalAsr.modelUsable() && (localErrors < 2 || !platformOk)
+        if (useLocal) {
             setRecognizerMode("Local ASR")
             listening = true
             LocalAsr.start(
                 onPartial = onPartial,
-                onFinal = { t -> listening = false; onFinal(t) },
-                onError = { e -> listening = false; onError(e) },
+                onFinal = { t ->
+                    listening = false
+                    if (t.isNotBlank()) {
+                        localErrors = 0
+                        doneFinal(t)
+                    } else {
+                        // Fix 1 (empty-result accounting): an empty final is
+                        // a failure on this path too — no counter bypass.
+                        localErrors = minOf(localErrors + 1, 10)
+                        doneError(SpeechRecognizer.ERROR_NO_MATCH)
+                    }
+                },
+                onError = { e ->
+                    listening = false
+                    localErrors = minOf(localErrors + 1, 10)
+                    doneError(e)
+                },
             )
             return
         }
         if (!platformOk) {
-            // Last resort: try the local model even if a previous load failed is
-            // pointless (loadFailed is sticky) — report the client error.
-            onError(SpeechRecognizer.ERROR_CLIENT)
+            // The local model failed to load (sticky) and there is no
+            // platform recognizer either — report the client error.
+            doneError(SpeechRecognizer.ERROR_CLIENT)
             return
         }
         setRecognizerMode("Online")
-        startPlatformListening(ctx, onPartial, onFinal, onError)
+        startPlatformListening(ctx, onPartial, doneFinal, doneError)
     }
 
     private fun setRecognizerMode(mode: String) {
@@ -399,6 +441,24 @@ object Voice {
     }
 
     private fun startPlatformListening(
+        ctx: Context,
+        onPartial: (String) -> Unit,
+        onFinal: (String) -> Unit,
+        onError: (Int) -> Unit,
+    ) {
+        // Fix 1: the platform path takes the SAME settle discipline as the
+        // local path — wait (off the main thread) until the spotter and the
+        // snap detector have both been off the mic for ~150 ms before the
+        // recognizer opens. v4.0 skipped this entirely, which is how the
+        // platform recognizer kept initializing into a busy mic and hearing
+        // nothing at every wake.
+        listenExec.execute {
+            MicArbiter.awaitSpotterSettled()
+            main.post { startPlatformListeningSettled(ctx, onPartial, onFinal, onError) }
+        }
+    }
+
+    private fun startPlatformListeningSettled(
         ctx: Context,
         onPartial: (String) -> Unit,
         onFinal: (String) -> Unit,
@@ -423,11 +483,22 @@ object Voice {
                     }
                     override fun onResults(results: Bundle?) {
                         listening = false
-                        platformErrors = 0
                         val t = results
                             ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                             ?.firstOrNull()
-                        if (!t.isNullOrBlank()) onFinal(t) else onError(SpeechRecognizer.ERROR_NO_MATCH)
+                        if (!t.isNullOrBlank()) {
+                            platformErrors = 0
+                            onFinal(t)
+                        } else {
+                            // Fix 1 (empty-result accounting): v4.0 called
+                            // onError(ERROR_NO_MATCH) directly here, BYPASSING
+                            // platformErrors — so a recognizer that captured
+                            // silence at every wake never accumulated the
+                            // failures that would have flipped the engine.
+                            // An empty result IS a failure on this path.
+                            platformErrors = minOf(platformErrors + 1, 10)
+                            onError(SpeechRecognizer.ERROR_NO_MATCH)
+                        }
                     }
                     override fun onError(error: Int) {
                         listening = false
@@ -457,6 +528,8 @@ object Voice {
 
     fun stopListening() {
         LocalAsr.stop()
+        // The listen is over either way: snap detection re-arms.
+        SnapDetector.resume()
         main.post {
             try { recognizer?.stopListening() } catch (_: Exception) {}
             listening = false
@@ -465,6 +538,7 @@ object Voice {
 
     fun destroy() {
         LocalAsr.stop()
+        listenExec.shutdownNow()
         synchronized(this) {
             kokoroWatchdog?.shutdownNow()
             kokoroWatchdog = null

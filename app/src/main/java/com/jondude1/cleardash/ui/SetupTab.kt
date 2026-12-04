@@ -254,6 +254,15 @@ private fun CompanionCard() {
             val lastSnap = CompanionState.lastSnapNote
             val wxTemp = CompanionState.weatherTempF
             val wxCond = CompanionState.weatherCondition
+            // v4.1 diagnostics (Fixes 1, 2, 4, 5)
+            val silentCaptures = CompanionState.silentCapturesThisDrive
+            val guardedErrors = CompanionState.guardedErrorsThisDrive
+            val lastGuardedError = CompanionState.lastGuardedErrorText
+            val snapNearMisses = CompanionState.snapNearMissesThisDrive
+            val lastNearMiss = CompanionState.lastSnapNearMiss
+            val gpsEnabled = Prefs.gpsEnabled
+            val gpsOk = DataHub.state.value.gpsOk
+            val gpsFixAt = DataHub.state.value.gpsFixAt
         }
     }
 
@@ -319,6 +328,14 @@ private fun CompanionCard() {
             }
             Switch(checked = snapsOn, onCheckedChange = { snapsOn = it; Companion.setSnapsEnabled(ctx, it) })
         }
+        var gpsOn by remember { mutableStateOf(Prefs.gpsEnabled) }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text("GPS location", color = C.text, fontSize = 15.sp)
+                Hint("Atlas's position comes from this phone's own GPS — quick and direct, nothing in between. Turn it off and Atlas gets no position at all (he'll say so) instead of coasting on a stale fix. The diagnostics below show the live fix age.")
+            }
+            Switch(checked = gpsOn, onCheckedChange = { gpsOn = it; Prefs.gpsEnabled = it })
+        }
         Text("Diagnostics", color = C.text, fontSize = 15.sp)
         StatusLine(
             "Last wake",
@@ -352,7 +369,30 @@ private fun CompanionCard() {
             diag.summariesPending == 0,
         )
         StatusLine("Media duck", diag.duck, if (diag.duck == "held") true else null)
+        StatusLine(
+            "GPS",
+            when {
+                !diag.gpsEnabled -> "Off in Setup — Atlas has no position"
+                diag.gpsFixAt == 0L -> "On (GPS provider) — no fix yet"
+                else -> {
+                    val ageS = (System.currentTimeMillis() - diag.gpsFixAt) / 1000
+                    "On (GPS provider) — fix ${ageS}s ago" + if (diag.gpsOk) "" else " · fix stale"
+                }
+            },
+            if (!diag.gpsEnabled) null else diag.gpsOk,
+        )
         StatusLine("Recognizer", diag.recognizer, null)
+        StatusLine(
+            "Silent captures",
+            "${diag.silentCaptures} this drive — mic opened but heard digital silence (retried once each)",
+            if (diag.silentCaptures == 0) true else null,
+        )
+        StatusLine(
+            "Guarded errors",
+            if (diag.guardedErrors == 0) "0 — no error text kept off the speakers"
+            else "${diag.guardedErrors} kept off the speakers · last: ${diag.lastGuardedError.take(90)}",
+            if (diag.guardedErrors == 0) true else null,
+        )
         StatusLine(
             "Voice engine",
             if (diag.voice == "Local TTS" && diag.kokoroStatus.isNotBlank()) {
@@ -371,6 +411,12 @@ private fun CompanionCard() {
             "${diag.snaps} accepted · ${diag.snapCandidates} look-alikes rejected" +
                 if (diag.lastSnap.isNotBlank()) " · last: ${diag.lastSnap}" else "",
             if (diag.snaps == 0) null else true,
+        )
+        StatusLine(
+            "Snap near-misses",
+            if (diag.snapNearMisses == 0) "None — no transient reached half the level bar"
+            else "${diag.snapNearMisses} reached 50–100% of the bar · last: ${diag.lastNearMiss}",
+            if (diag.snapNearMisses == 0) null else true,
         )
         StatusLine(
             "Last trip",

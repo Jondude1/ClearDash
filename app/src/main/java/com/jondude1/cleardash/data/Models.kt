@@ -86,6 +86,10 @@ data class VehicleState(
     val gpsOk: Boolean = false,
     val lat: Double? = null,
     val lon: Double? = null,
+    /** v4.1 (Fix 4): when the last real GPS fix landed (ms) — Setup shows the
+     *  fix age so "Atlas just knows where we are" is verifiable, and stale
+     *  fixes are visible instead of silently trusted. */
+    val gpsFixAt: Long = 0L,
     /** GPS course over ground, degrees (0 = north). Null when the fix carries no bearing. */
     val headingDeg: Float? = null,
     val speedLimitMph: Int? = null,

@@ -60,8 +60,19 @@ object CompanionState {
     @Volatile var kokoroStatus: String = ""
     @Volatile var lastHermesLatencyMs: Long = -1L
     @Volatile var lastHermesError: String = ""
-    /** "Online" (platform SpeechRecognizer) or "Local ASR" (on-device sherpa). */
-    @Volatile var recognizerMode: String = "Online"
+    /** "Local ASR" (on-device sherpa — the v4.1 default ear) or "Online"
+     *  (platform SpeechRecognizer, fallback only). */
+    @Volatile var recognizerMode: String = "Local ASR"
+    /** v4.1 (Fix 1): local captures whose peak level was ~0 — the mic opened
+     *  but heard digital silence (the silent-capture failure). Counted so a
+     *  bad mic handoff is measurable in Setup, not guessed at. */
+    @Volatile var silentCapturesThisDrive: Int = 0
+    /** v4.1 (Fix 5): brain replies the error-speech guard kept OFF the
+     *  speakers (they matched error signatures — HTTP phrasing, exception
+     *  text, provider error JSON). The full text of the most recent one is
+     *  kept here for Setup diagnostics instead of being read aloud. */
+    @Volatile var guardedErrorsThisDrive: Int = 0
+    @Volatile var lastGuardedErrorText: String = ""
     /** "Kokoro" or "Local TTS" — the engine that spoke the most recent line. */
     @Volatile var voiceEngine: String = "Local TTS"
 
@@ -93,6 +104,12 @@ object CompanionState {
     @Volatile var snapsThisDrive: Int = 0
     @Volatile var snapCandidatesThisDrive: Int = 0
     @Volatile var lastSnapNote: String = ""
+    /** v4.1 (Fix 2): sub-bar near-misses — transient peaks that reached
+     *  50–100% of the snap level bar but never crossed it. If snaps "never
+     *  fire" this counter (and the last peak vs bar) shows whether the bar
+     *  is simply too high, instead of the old featureless 0/0. */
+    @Volatile var snapNearMissesThisDrive: Int = 0
+    @Volatile var lastSnapNearMiss: String = ""
 
     /** Conversation duck state (DUCK, DON'T PAUSE): off / held / delayed /
      *  denied / lost — shown in Setup Voice diagnostics. */

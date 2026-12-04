@@ -15,7 +15,7 @@ android {
         minSdk = 29
         targetSdk = 35
         versionCode = runNumber
-        versionName = "4.0.$runNumber"
+        versionName = "4.1.$runNumber"
     }
 
     // Signing material never lives in the repo. CI restores the keystore from

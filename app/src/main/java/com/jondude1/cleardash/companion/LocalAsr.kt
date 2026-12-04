@@ -40,6 +40,9 @@ import java.io.FileOutputStream
 object LocalAsr {
     private const val TAG = "LocalAsr"
 
+    /** Peak amplitude below this (≈ −54 dBFS) is a dead capture, not quiet. */
+    private const val SILENT_PEAK = 0.002f
+
     /** Exact size of the reassembled encoder; anything else is a corrupt copy. */
     private const val ENCODER_SIZE = 42_845_182L
     private const val ENCODER_PARTS = 4
@@ -190,19 +193,66 @@ object LocalAsr {
         stopRequested = true
     }
 
-    @SuppressLint("MissingPermission")
+    /** Outcome of one capture session (v4.1, Fix 1). SILENT is distinct from
+     *  EMPTY: EMPTY heard real acoustic energy but no words; SILENT's peak
+     *  level was ~0 — the record opened against a mic that delivered digital
+     *  silence, the initialized-but-silent failure. */
+    private sealed interface CaptureOutcome {
+        data class Text(val text: String) : CaptureOutcome
+        object Empty : CaptureOutcome
+        object Silent : CaptureOutcome
+        data class Failed(val code: Int) : CaptureOutcome
+    }
+
     private fun capture(
         onPartial: (String) -> Unit,
         onFinal: (String) -> Unit,
         onError: (Int) -> Unit,
     ) {
+        var attempt = 0
+        while (true) {
+            when (val r = captureOnce(onPartial)) {
+                is CaptureOutcome.Text -> {
+                    onFinal(r.text)
+                    return
+                }
+                is CaptureOutcome.Failed -> {
+                    onError(r.code)
+                    return
+                }
+                CaptureOutcome.Empty -> {
+                    onError(SpeechRecognizer.ERROR_NO_MATCH)
+                    return
+                }
+                CaptureOutcome.Silent -> {
+                    // Fix 1 (silent-capture detection): count it so the
+                    // failure is measurable in Setup diagnostics, and retry
+                    // ONCE with a fresh record (the F3 remedy) before the
+                    // empty result is allowed to stand.
+                    CompanionState.silentCapturesThisDrive++
+                    CompanionState.bump()
+                    if (attempt == 0) {
+                        attempt++
+                        Log.i(TAG, "Silent capture (peak ≈ 0) — one fresh-record retry")
+                        try { Thread.sleep(200) } catch (_: InterruptedException) {}
+                        continue
+                    }
+                    Log.w(TAG, "Silent capture again after retry — reporting no-match")
+                    onError(SpeechRecognizer.ERROR_NO_MATCH)
+                    return
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun captureOnce(onPartial: (String) -> Unit): CaptureOutcome {
         // Model load happens here, on the capture thread — never on the caller's.
         if (!isAvailable()) {
             capturing = false
-            onError(SpeechRecognizer.ERROR_CLIENT)
-            return
+            return CaptureOutcome.Failed(SpeechRecognizer.ERROR_CLIENT)
         }
-        val rec = recognizer ?: run { capturing = false; onError(SpeechRecognizer.ERROR_CLIENT); return }
+        val rec = recognizer ?: run { capturing = false; return CaptureOutcome.Failed(SpeechRecognizer.ERROR_CLIENT) }
         // F3: wait for the wake spotter to fully let go of the mic (~150 ms
         // settle) before opening our record — see MicArbiter. Capture config is
         // explicit: VOICE_RECOGNITION source at 16 kHz mono PCM16.
@@ -220,15 +270,15 @@ object LocalAsr {
         if (audio == null || audio.state != AudioRecord.STATE_INITIALIZED) {
             audio?.release()
             capturing = false
-            onError(SpeechRecognizer.ERROR_AUDIO)
-            return
+            return CaptureOutcome.Failed(SpeechRecognizer.ERROR_AUDIO)
         }
         val stream = rec.createStream()
         val buf = ShortArray(1600) // 100 ms at 16 kHz
         var lastText = ""
         var heardSpeech = false
+        var peakAbs = 0f
         val startedAt = System.currentTimeMillis()
-        var delivered = false
+        var outcome: CaptureOutcome = CaptureOutcome.Empty
         try {
             audio.startRecording()
             while (!stopRequested) {
@@ -242,6 +292,10 @@ object LocalAsr {
                     continue
                 }
                 val f = FloatArray(n) { buf[it] / 32768f }
+                for (v in f) {
+                    val a = if (v < 0) -v else v
+                    if (a > peakAbs) peakAbs = a
+                }
                 stream.acceptWaveform(f, 16000)
                 while (rec.isReady(stream)) rec.decode(stream)
                 val text = rec.getResult(stream).text.trim()
@@ -258,16 +312,24 @@ object LocalAsr {
             stream.inputFinished()
             while (rec.isReady(stream)) rec.decode(stream)
             val finalText = rec.getResult(stream).text.trim()
-            delivered = true
-            if (finalText.isNotBlank()) onFinal(finalText) else onError(SpeechRecognizer.ERROR_NO_MATCH)
+            outcome = when {
+                finalText.isNotBlank() -> CaptureOutcome.Text(finalText)
+                // Fix 1: no words AND a ~0 peak means the capture itself was
+                // dead — digital silence from a mic handoff that never
+                // landed — not a quiet room. (A working mic in a quiet car
+                // still shows a noise floor well above this.)
+                peakAbs < SILENT_PEAK -> CaptureOutcome.Silent
+                else -> CaptureOutcome.Empty
+            }
         } catch (e: Exception) {
             Log.w(TAG, "capture error: ${e.message}")
-            if (!delivered) onError(SpeechRecognizer.ERROR_AUDIO)
+            outcome = CaptureOutcome.Failed(SpeechRecognizer.ERROR_AUDIO)
         } finally {
             try { audio.stop() } catch (_: Exception) {}
             audio.release()
             stream.release()
             capturing = false
         }
+        return outcome
     }
 }

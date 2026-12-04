@@ -135,6 +135,21 @@ object Companion {
      *  follow-up) so one drive doesn't harp on a single register. */
     private var chatterModeIdx = 0
 
+    // ── v4.1 (Fix 3) commute model state — reset in start() ──
+    /** Where this drive's trip began (first fix after the trip started) —
+     *  the anchor the commute classification is measured from. */
+    @Volatile private var driveStartLat: Double? = null
+    @Volatile private var driveStartLon: Double? = null
+    /** The live commute classification, refreshed on the trip tick;
+     *  null = unclassified (stays neutral). */
+    @Volatile private var commute: CommuteModel.Classification? = null
+
+    // ── v4.1 (Fix 5) outage announcement budget — reset in start() ──
+    /** Outage and recovery are each announced AT MOST once per drive, so a
+     *  flapping connection can't keep interrupting the music to report itself. */
+    private var outageSpokenThisDrive = false
+    private var recoverySpokenThisDrive = false
+
     // ── v4 DUCK, DON'T PAUSE — conversation-session audio focus ──
     // During a conversation JON initiated (wake word or two snaps) the app
     // holds AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK for the WHOLE session:
@@ -405,6 +420,17 @@ object Companion {
         CompanionState.snapsThisDrive = 0
         CompanionState.snapCandidatesThisDrive = 0
         CompanionState.lastSnapNote = ""
+        // v4.1 per-drive diagnostics + model state
+        CompanionState.snapNearMissesThisDrive = 0
+        CompanionState.lastSnapNearMiss = ""
+        CompanionState.silentCapturesThisDrive = 0
+        CompanionState.guardedErrorsThisDrive = 0
+        CompanionState.lastGuardedErrorText = ""
+        driveStartLat = null
+        driveStartLon = null
+        commute = null
+        outageSpokenThisDrive = false
+        recoverySpokenThisDrive = false
         unflushedTalk.clear()
         releaseConversationDuck()
         summaryInFlight = false
@@ -475,7 +501,22 @@ object Companion {
         // Trip tracker: fed a state tick every 2 s; a finished trip debriefs once.
         sc.launch {
             while (isActive) {
-                TripTracker.onTick(DataHub.state.value)
+                val st = DataHub.state.value
+                // v4.1 (Fix 3): keep the commute classification live — latch
+                // the trip's start anchor on the first fix of the trip, then
+                // re-classify from live progress on every tick.
+                if (TripTracker.isActive) {
+                    if (driveStartLat == null && st.gpsOk && st.lat != null && st.lon != null) {
+                        driveStartLat = st.lat
+                        driveStartLon = st.lon
+                    }
+                    commute = CommuteModel.classify(driveStartLat, driveStartLon, st.lat, st.lon)
+                } else if (driveStartLat != null) {
+                    driveStartLat = null
+                    driveStartLon = null
+                    commute = null
+                }
+                TripTracker.onTick(st)
                 delay(2_000)
             }
         }
@@ -812,7 +853,11 @@ object Companion {
                 }
                 if (summary != null) {
                     ConversationSummaries.enqueue(summary)
-                    Prefs.lastSummaryText = summary
+                    // v4.1 (Fix 3): the summary also joins the rolling on-device
+                    // memory (last 3) that systemPrompt() reads back — v4.0 sent
+                    // summaries to Hermes but never read them again, so every
+                    // drive started amnesiac.
+                    Prefs.pushRecentSummary(summary)
                     Log.i(TAG, "Conversation summary queued for Hermes (${summary.length} chars)")
                 }
             } finally {
@@ -1376,6 +1421,44 @@ object Companion {
      * stream fails before a single sentence, fall back to the plain chat call;
      * if it dies mid-reply, the sentences already spoken ARE the reply.
      */
+    // ───────────────────────── v4.1 (Fix 5) error speech policy ─────────────────────────
+    // Jon (2026-12-04): "if an error occurs say something small and log it,
+    // or try to fix it" — never read a full error message aloud over his
+    // music. Raw transport errors never reached TTS, but brain REPLIES are
+    // spoken verbatim: when the brain (or a provider behind it) answers with
+    // error-flavored text, the whole thing got read out. This guard sits
+    // between brain text and the speakers on both speak paths (askHermes
+    // and chatter): a matching reply is NOT spoken — the exchange gets one
+    // short line instead, and the full text is logged into diagnostics
+    // (CompanionState.lastGuardedErrorText) and counted.
+
+    /** The one short line an exchange gets when its reply was error text. */
+    private const val ERROR_FALLBACK_LINE = "That one didn't come through — try me again in a moment."
+
+    private val errorSpeechPatterns = listOf(
+        Regex("(?i)\\bhttp\\s*\\d{3}\\b"),                       // "HTTP 500", "http 401"
+        Regex("(?i)\\bstatus\\s*(code)?\\s*[:=]?\\s*[45]\\d\\d\\b"), // "status code 503"
+        Regex("(?i)\\berror\\s*code\\b"),
+        Regex("(?i)\\bexception\\b"),
+        Regex("(?i)\\bstack\\s*trace\\b|\\btraceback\\b"),
+        Regex("(?i)i\\s+encountered\\s+an\\s+error"),
+        Regex("(?i)an\\s+error\\s+occurred\\s+while"),
+        Regex("(?i)\"error\"\\s*:"),                             // provider error JSON key
+        Regex("(?i)\\bat\\s+[a-z0-9_.]+\\.[A-Z][A-Za-z0-9_]*\\([^)]*\\)"), // stack-frame fragment
+    )
+
+    /** True when [text] reads like an error report rather than conversation. */
+    private fun looksLikeErrorSpeech(text: String): Boolean =
+        errorSpeechPatterns.any { it.containsMatchIn(text) }
+
+    /** Records a guarded reply: full text to diagnostics, count bumped, log written. */
+    private fun noteGuardedError(text: String, source: String) {
+        CompanionState.guardedErrorsThisDrive++
+        CompanionState.lastGuardedErrorText = text.take(500)
+        CompanionState.bump()
+        Log.w(TAG, "Error-speech guard kept a $source reply off the speakers: ${text.take(200)}")
+    }
+
     private fun askHermes(userText: String) {
         CompanionState.setOrb(OrbState.THINKING)
         val sc = scope ?: CoroutineScope(SupervisorJob() + Dispatchers.IO).also { scope = it }
@@ -1397,7 +1480,15 @@ object Companion {
                     speakChunkAndWait(item.first, item.second)
                 }
             }
+            // Fix 5: each streamed sentence passes the error guard BEFORE it
+            // can reach the speakers — an error-flavored sentence is dropped
+            // here and never enqueued, so it is never read aloud.
+            var streamGuardTripped = false
             val streamed = HermesClient.chatStream(systemPrompt(), history.toList(), userText) { sentence ->
+                if (looksLikeErrorSpeech(sentence)) {
+                    streamGuardTripped = true
+                    return@chatStream
+                }
                 spokenText.append(sentence).append(' ')
                 val id = "utt-${utteranceSeq.incrementAndGet()}"
                 chunks.trySend(id to sentence)
@@ -1417,23 +1508,41 @@ object Companion {
                 endConversation()
                 return@launch
             }
+            // Fix 5: the reply as a whole is error text and nothing real was
+            // spoken (the common case: the stream carried only the error, or
+            // the non-streamed fallback returned it). It never reaches TTS,
+            // history or the card — Jon hears ONE short line, the full text
+            // goes to diagnostics, and the follow-up window stays open so he
+            // can simply repeat himself.
+            if (spokenText.isBlank() && looksLikeErrorSpeech(reply)) {
+                noteGuardedError(reply, "askHermes")
+                CompanionState.lastAtlasLine = ERROR_FALLBACK_LINE
+                CompanionState.bump()
+                speak(SpeechKind.EXCHANGE, ERROR_FALLBACK_LINE, followUp = true)
+                return@launch
+            }
             if (!CompanionState.hermesUp) {
                 CompanionState.hermesUp = true
                 retryJob?.cancel()
                 CompanionState.bump()
             }
-            history.addLast(HermesClient.Turn(userText, reply))
+            // If the guard dropped a sentence mid-stream, history/card/transcript
+            // carry what Jon actually heard, not the raw text with the error in it.
+            val displayReply = if (streamGuardTripped && spokenText.isNotBlank()) {
+                spokenText.toString().trim()
+            } else reply
+            history.addLast(HermesClient.Turn(userText, displayReply))
             while (history.size > 6) history.removeFirst()
-            noteTranscript("Atlas: $reply")
+            noteTranscript("Atlas: $displayReply")
             // A reply that ends on a question holds the EXPECTANT face (spec H).
-            questionExpectant = reply.trimEnd().trimEnd('.', ' ').endsWith("?")
-            CompanionState.lastAtlasLine = reply
+            questionExpectant = displayReply.trimEnd().trimEnd('.', ' ').endsWith("?")
+            CompanionState.lastAtlasLine = displayReply
             CompanionState.bump()
             // Ghost card grammar (v4): the reply becomes a side-zone card —
             // key–value rows when the reply is shaped like them, otherwise
             // the lead sentence as headline and the rest as body lines.
-            val rows = CarCards.parseRows(reply)
-            val answerLines = CarCards.toAnswerLines(reply)
+            val rows = CarCards.parseRows(displayReply)
+            val answerLines = CarCards.toAnswerLines(displayReply)
             CompanionState.setCard(
                 if (rows.size >= 2) {
                     CompCard(
@@ -1442,14 +1551,14 @@ object Companion {
                     )
                 } else {
                     CompCard(
-                        "ATLAS", answerLines.firstOrNull() ?: reply.take(90),
+                        "ATLAS", answerLines.firstOrNull() ?: displayReply.take(90),
                         "", CardKind.INFO, lines = answerLines.drop(1),
                     )
                 }
             )
             if (spokenText.isBlank()) {
                 // The fallback chat path produced the reply — nothing spoken yet.
-                speak(SpeechKind.EXCHANGE, reply, followUp = true)
+                speak(SpeechKind.EXCHANGE, displayReply, followUp = true)
             } else {
                 // Streamed reply already spoken chunk by chunk: run the same
                 // follow-up window the single-utterance path ends with.
@@ -1572,6 +1681,13 @@ object Companion {
             else -> "Good evening"
         }
         val parts = mutableListOf("$daypart, Jon.")
+        // v4.1 (Fix 3): a classified commute is greeted as what it is —
+        // known, expected, never a question about where he's headed.
+        when (commute?.kind) {
+            CommuteModel.Kind.MORNING_COMMUTE, CommuteModel.Kind.TO_WORK -> parts += "Off to work."
+            CommuteModel.Kind.EVENING_COMMUTE, CommuteModel.Kind.TO_HOME -> parts += "Heading home."
+            null -> {}
+        }
         s.obd.fuelPct?.let { parts += "Fuel's at $it%." }
         tireGreetingLine(s)?.let { parts += it }
         s.obd.coolantF?.let { if (it < 100f) parts += "Coolant's still warming up." }
@@ -1680,7 +1796,7 @@ object Companion {
             Geo.distanceM(lat!!, lon!!, lastChatterLat!!, lastChatterLon!!)
         } else Double.MAX_VALUE
         val factReady = hasFix && (lastChatterAt == 0L || roadChanged || moved >= 4_023)
-        val callbackReady = Prefs.lastSummaryText.isNotBlank() || unflushedTalk.isNotEmpty() || history.isNotEmpty()
+        val callbackReady = Prefs.recentSummaries().isNotEmpty() || unflushedTalk.isNotEmpty() || history.isNotEmpty()
         val followupReady = lastConversationEndAt != 0L &&
             now - lastConversationEndAt < 12 * 60_000 && history.isNotEmpty()
         val modes = listOf("OPENER", "FACT", "CALLBACK", "FOLLOWUP")
@@ -1718,7 +1834,7 @@ object Companion {
             else usedChatterSubjects.joinToString("; ")
         val timeStr = SimpleDateFormat("h:mm a", Locale.US).format(Date())
         val placeLine = if (hasFix) {
-            "Jon's position from the car's own GPS: latitude ${"%.2f".format(lat!!)}, longitude ${"%.2f".format(lon!!)}, " +
+            "Jon's position from the car's own GPS: latitude ${"%.5f".format(lat!!)}, longitude ${"%.5f".format(lon!!)}, " +
                 "$heading, speed ${speed.roundToInt()} mph, $timeStr. " +
                 if (road != null) "The road he's on is $road." else "The road name is unknown."
         } else {
@@ -1745,7 +1861,12 @@ object Companion {
             """.trimIndent().replace('\n', ' ')
             "CALLBACK" -> {
                 val material = buildString {
-                    if (Prefs.lastSummaryText.isNotBlank()) append("Summary of an earlier conversation: ${Prefs.lastSummaryText} ")
+                    // v4.1 (Fix 3): callback material is the rolling memory —
+                    // the last few drives' summaries, not just the newest one.
+                    val summaries = Prefs.recentSummaries()
+                    if (summaries.isNotEmpty()) {
+                        append("Summaries of recent drives: ${summaries.joinToString(" | ")} ")
+                    }
                     val tail = unflushedTalk.takeLast(6)
                     if (tail.isNotEmpty()) append("Recent talk this drive: ${tail.joinToString(" ")}")
                 }.trim()
@@ -1788,6 +1909,14 @@ object Companion {
                 val reply = HermesClient.chat(systemPrompt(), emptyList(), prompt)
                 if (reply == null) return@launch // unreachable: stay silent, cadence already stamped
                 if (reply.trim().trimEnd('.').equals("PASS", ignoreCase = true)) return@launch
+                // Fix 5: the error guard covers chatter too — an error-flavored
+                // reply is logged and counted, never spoken, never carded. (No
+                // fallback line here: proactive speech inventing an apology
+                // would itself be the interruption Jon banned.)
+                if (looksLikeErrorSpeech(reply)) {
+                    noteGuardedError(reply, "chatter")
+                    return@launch
+                }
                 // An alert or a conversation outranks chatter: if the moment
                 // has passed while the brain was thinking, drop the line.
                 if (conversationActive || CompanionState.quietDrive) return@launch
@@ -2692,7 +2821,13 @@ object Companion {
         if (CompanionState.orbState == OrbState.IDLE || CompanionState.orbState == OrbState.THINKING) {
             CompanionState.setOrb(OrbState.OFFLINE)
         }
-        speak(SpeechKind.PROACTIVE, "I've lost the house — I'll keep trying.")
+        // Fix 5: the outage is ANNOUNCED at most once per drive. A flapping
+        // connection re-enters this path on every flap; the state still
+        // tracks (orb OFFLINE, retry loop), but the speakers stay out of it.
+        if (!outageSpokenThisDrive) {
+            outageSpokenThisDrive = true
+            speak(SpeechKind.PROACTIVE, "I've lost the house — I'll keep trying.")
+        }
         if (retryJob?.isActive != true) {
             val sc = scope ?: return
             retryJob = sc.launch {
@@ -2702,7 +2837,11 @@ object Companion {
                         CompanionState.hermesUp = true
                         CompanionState.bump()
                         if (CompanionState.orbState == OrbState.OFFLINE) CompanionState.setOrb(OrbState.IDLE)
-                        speak(SpeechKind.PROACTIVE, "Back with you.")
+                        // Fix 5: recovery is also announced at most once per drive.
+                        if (!recoverySpokenThisDrive) {
+                            recoverySpokenThisDrive = true
+                            speak(SpeechKind.PROACTIVE, "Back with you.")
+                        }
                         break
                     }
                 }
@@ -2813,15 +2952,52 @@ object Companion {
             context below is what you know about the car right now.
         """.trimIndent().replace('\n', ' ')
 
+        // v4.1 (Fix 3) MEMORY: the summaries of recent drives, read back at
+        // last — v4.0 shipped them to Hermes but the prompt carried nothing
+        // of earlier drives, so Atlas re-asked settled questions daily.
+        // Plus the standing geography and, when classified, this drive's
+        // commute stated AS FACT with the never-ask rule.
+        val memory = StringBuilder()
+        val recent = Prefs.recentSummaries()
+        if (recent.isNotEmpty()) {
+            memory.append(" Memory — recent drives: ")
+            memory.append(recent.joinToString(" | "))
+            memory.append(".")
+        }
+        memory.append(
+            " Standing facts: the car is a 2018 Mazda CX-5 named Stitch — Jon named it" +
+                " for its blue-and-black coloring, and he likes hearing the name used" +
+                " naturally when you talk about the car. Jon's home is in Saegertown and" +
+                " his work is in Edinboro." +
+                " On weekday mornings he drives from home toward Edinboro — that is his commute" +
+                " TO work; on weekday evenings he drives from Edinboro toward Saegertown — his" +
+                " commute HOME. He makes this drive every workday."
+        )
+        commute?.let { c ->
+            memory.append(" ${c.kind.fact}")
+            memory.append(
+                " Never ask whether this drive is a standard commute or a trip to a new" +
+                    " place — you already know which it is. Greet him and act accordingly."
+            )
+        }
+
         val o = s.obd
         val ctx = StringBuilder(" Live context:")
         ctx.append(" ${SimpleDateFormat("EEEE h:mm a", Locale.US).format(Date())}.")
         // WHERE the car is (v4 full-context rule): road, place, heading.
+        // v4.1 (Fix 4): full coordinate precision (was "%.2f" ≈ 1.1 km slop).
         if (s.roadName != null) ctx.append(" On ${s.roadName}.")
         if (s.lat != null && s.lon != null) {
-            ctx.append(" Position ${"%.2f".format(s.lat)}, ${"%.2f".format(s.lon)}")
+            ctx.append(" Position ${"%.5f".format(s.lat)}, ${"%.5f".format(s.lon)}")
             s.headingDeg?.let { ctx.append(", heading ${compassName(it)}") }
             ctx.append(".")
+        } else {
+            // No fix: say so honestly instead of letting the brain assume a
+            // stale position (Fix 4 — GPS off in Setup is a stated fact).
+            ctx.append(
+                if (!Prefs.gpsEnabled) " Position unavailable — GPS is turned off in Setup."
+                else " Position unavailable — no GPS fix yet."
+            )
         }
         ctx.append(" Speed ${speed.roundToInt()} mph")
         s.speedLimitMph?.let { ctx.append(" (limit $it)") }
@@ -2865,6 +3041,6 @@ object Companion {
         if (nav != null && nav.instruction.isNotBlank()) {
             ctx.append(" Navigating: ${nav.instruction}${if (nav.distance.isNotEmpty()) " in ${nav.distance}" else ""}${if (nav.eta.isNotEmpty()) ", ${nav.eta}" else ""}.")
         }
-        return base + ctx.toString()
+        return base + memory.toString() + ctx.toString()
     }
 }

@@ -24,6 +24,10 @@ class LocationSource(context: Context) : LocationListener {
     }
     private var lastFix = 0L
 
+    /** v4.1 (Fix 4): wall-clock time of the most recent fix this source delivered. */
+    @Volatile var lastFixAt: Long = 0L
+        private set
+
     @SuppressLint("MissingPermission")
     fun start() {
         handler.post {
@@ -46,10 +50,12 @@ class LocationSource(context: Context) : LocationListener {
 
     override fun onLocationChanged(loc: Location) {
         lastFix = System.currentTimeMillis()
+        lastFixAt = lastFix
         val mph = if (loc.hasSpeed()) loc.speed * 2.23694f else null
         DataHub.update {
             it.copy(
                 gpsOk = true,
+                gpsFixAt = lastFix,
                 lat = loc.latitude,
                 lon = loc.longitude,
                 headingDeg = if (loc.hasBearing()) loc.bearing else it.headingDeg,
